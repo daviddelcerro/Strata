@@ -5980,7 +5980,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31995,
+     "line": 32004,
      "backend": "cuda-hip",
      "fn": "value"
     }
@@ -7491,7 +7491,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1342"
+   ],
    "first_commit": "",
    "first_date": "",
    "since": "",
@@ -60111,6 +60113,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PCIE_DMA_RULE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20090,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1335"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "PCIe alone (no CPU experts) only when it is predicted 20% faster, after two readings, and re-checked for the whole run; discrete cards with a link of 20 GB/s or more, no --pcie-frac. Not measured on a GPU yet.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PCIE_FAST_LINK",
    "backends": [
     "cuda-hip"
@@ -86703,6 +86740,39 @@
    "status": "default",
    "owner": "platform",
    "note": "[reviewed] READ_AHEAD=0 turns read-ahead off; on by default. [split145/v1/docs/TROUBLESHOOTING.md:65]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RECODE_TEST_ROUNDS",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/expert_recode_store_test.cpp",
+     "line": 112,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2000",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "kernels/cpu",
+   "note": "expert_recode_store_test only: fewer rounds, for a ThreadSanitizer build",
    "retire_after": "",
    "retired_in": ""
   },
