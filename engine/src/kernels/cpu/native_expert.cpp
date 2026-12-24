@@ -13,6 +13,7 @@
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/expert_recode.hpp"
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
@@ -673,6 +674,14 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
 #endif
+#if defined(STRATA_CPU_RECODE_BUILT)
+    if (recode_is(f.gu_type)) {   // a recoded copy (expert_recode.hpp): the float order of the kernel this group has below, on recode_cpu_ok() CPUs
+        const int src = recode_source_type(f.gu_type), mt_min = native_gu_mt_min(src);
+        const bool legacy = nt >= mt_min && (Arithmetic == NativeArithmetic::Default || mt_min <= 1);
+        recode256_gu_rows(src, legacy, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the
@@ -934,6 +943,12 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
 #endif
+#if defined(STRATA_CPU_RECODE_BUILT)
+    if (recode_is(f.d_type)) {   // a recoded copy: the down rows have the one-token dot's order at every group size
+        recode256_rows(recode_source_type(f.d_type), false, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
@@ -1096,6 +1111,20 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         }
     }
 }
+
+#if defined(STRATA_CPU_RECODE_BUILT)
+bool recode_cpu_ok(const char** why) {
+    static const char* const reason = [] () -> const char* {
+        if (!cpu_avx2_ok()) return "this CPU has no AVX2";
+        if (cpu_avx512_ok() || cpu_vnni_ok() || flavour_avx512()) return "this CPU runs the AVX-512 rows";
+        if (!flavour_avx2()) return "this build's one-token rows are not the AVX2 ones";
+        if (std::getenv("STRATA_NO_IQ256") != nullptr) return "STRATA_NO_IQ256 is set";
+        return nullptr;
+    }();
+    if (why != nullptr) *why = reason;
+    return reason == nullptr;
+}
+#endif
 
 // Keep one dispatch implementation: only width-sensitive IQ kernels need a different arithmetic path.
 // Already invariant kernels (including NVFP4) retain their shared decoding and scale handling.

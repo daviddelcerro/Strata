@@ -4,6 +4,7 @@
 // runs them through the pool's own run_split_multi_native (the engine's entry point), so every expert is a cold read like the engine's.  Modes:
 //   bwg_pool_bench [--workers 22] [--tasks 0] [--host 1] [--gu 12] [--down 7] [--arena-mb 6000] [--calls 3000] [--warm 300] [--distinct 7.7] [--thp 0|1]
 //                  [--nt1 0.78] [--seed 1] [--pin 1] [--sum 1]
+//   bwg_pool_bench --mix [the pool mode's options]          40 layers, each its own gate/up and down type (Qwen4-35B-A3B GSQ-RCO-IQ3_XXS); a q4_lite build has its shape
 //   bwg_pool_bench --direct [--arena-mb N] [--calls N]      one thread, native_gu_rows + native_down_rows over whole experts (hot when the arena is small)
 // Prints ms per layer call (median, mean) and, with --sum, an FNV hash of the outputs of the first calls so two builds / switch settings can be compared bit for bit.
 #include "strata/kernels/cpu/expert.hpp"
@@ -57,10 +58,22 @@ size_t block_bytes(int type) {
         case 7: return 24;     // Q5_1
         case 8: return 34;     // Q8_0
         case 6: return 22;     // Q5_0
+        case 16: return 66;    // IQ2_XXS
+        case 17: return 74;    // IQ2_XS
+        case 18: return 98;    // IQ3_XXS
+        case 21: return 110;   // IQ3_S
+        case 22: return 82;    // IQ2_S
+        case 29: return 56;    // IQ1_M
         default: return 0;
     }
 }
-int block_values(int type) { return type == 12 || type == 13 || type == 14 ? 256 : 32; }
+int block_values(int type) { return (type >= 12 && type <= 14) || (type >= 16 && type <= 18) || type == 21 || type == 22 || type == 29 ? 256 : 32; }
+
+// --mix: the routed experts' types of Qwen4-35B-A3B GSQ-RCO-IQ3_XXS by layer count (docs/QWEN4_35B.md section 14).  Which gate/up type meets which
+// down type in a layer is not in that table: the two lists are shuffled with the seed, so the pairing is synthetic.
+struct TypeCount { int type, layers; };
+constexpr TypeCount kMixGu[] = {{29, 1}, {16, 5}, {17, 4}, {22, 9}, {18, 3}, {21, 18}};
+constexpr TypeCount kMixDn[] = {{16, 1}, {17, 1}, {22, 4}, {18, 4}, {21, 30}};
 
 // scales / mins of every block get small finite f16 values (0x2e66 = ~0.1); the rest stays random
 void fix_scales(uint8_t* base, size_t rows, size_t row_bytes, int type, int n) {
@@ -69,6 +82,13 @@ void fix_scales(uint8_t* base, size_t rows, size_t row_bytes, int type, int n) {
     for (size_t r = 0; r < rows; ++r)
         for (size_t k = 0; k < nb; ++k) {
             uint8_t* d = base + r * row_bytes + k * bb;
+            if (type == 29) {   // IQ1_M: the f16 scale sits in the top nibbles of the four scale words
+                d[49] = (uint8_t) ((d[49] & 0x0f) | 0xe0);
+                d[51] = (uint8_t) ((d[51] & 0x0f) | 0x80);
+                d[53] = (uint8_t) ((d[53] & 0x0f) | 0x60);
+                d[55] = (uint8_t) (d[55] & 0x0f);
+                continue;
+            }
             d[0] = 0x8e; d[1] = 0x06;
             if (type == 12 || type == 13 || type == 7) { d[2] = 0x8e; d[3] = 0x06; }
         }
@@ -104,10 +124,108 @@ uint64_t fnv(const void* p, size_t n, uint64_t h) {
     return h;
 }
 
+uint8_t* big_alloc(size_t bytes) {
+#if defined(_WIN32)
+    return (uint8_t*) _aligned_malloc(bytes, 2 * 1024 * 1024);
+#else
+    return (uint8_t*) std::aligned_alloc(2 * 1024 * 1024, bytes);
+#endif
+}
+
+// One call = one layer of a decode window; the layers run in order, `calls` counts windows of 40 layers.
+int run_mix(int workers, int tasks, int host, int pin, double arena_mb, int calls, int warm, double distinct, double spread, double nt1, uint64_t seed, int sum) {
+    std::vector<int> gu, dn;
+    for (const TypeCount& c : kMixGu) gu.insert(gu.end(), (size_t) c.layers, c.type);
+    for (const TypeCount& c : kMixDn) dn.insert(dn.end(), (size_t) c.layers, c.type);
+    Rng sh(seed + 7);
+    for (size_t i = dn.size() - 1; i > 0; --i) std::swap(dn[i], dn[sh.next() % (i + 1)]);
+    for (size_t i = gu.size() - 1; i > 0; --i) std::swap(gu[i], gu[sh.next() % (i + 1)]);
+    const size_t L = gu.size();
+    std::vector<cpu::NativeFmt> f(L);
+    std::vector<size_t> eb(L), at(L), cnt(L);
+    size_t sum_eb = 0;
+    for (size_t l = 0; l < L; ++l) {
+        std::string err;
+        if (!cpu::native_fmt(gu[l], dn[l], cpu::H, cpu::FF, f[l], err)) { std::fprintf(stderr, "layer %zu: %s\n", l, err.c_str()); return 1; }
+        eb[l] = (f[l].bytes + 63) & ~(size_t) 63;
+        sum_eb += eb[l];
+    }
+    const size_t E = std::max<size_t>(8, (size_t) (arena_mb * 1048576.0) / sum_eb);
+    size_t total = 0;
+    for (size_t l = 0; l < L; ++l) { at[l] = total; total += E * eb[l]; }
+    total = (total + (2u << 20) - 1) & ~(size_t) ((2u << 20) - 1);
+    uint8_t* arena = big_alloc(total);
+    if (arena == nullptr) { std::fprintf(stderr, "no memory\n"); return 1; }
+    {
+        Rng r(seed);
+        for (size_t i = 0; i < total / 8; ++i) ((uint64_t*) arena)[i] = r.next();
+        for (size_t l = 0; l < L; ++l)
+            for (size_t e = 0; e < E; ++e) {
+                uint8_t* b = arena + at[l] + e * eb[l];
+                fix_scales(b, (size_t) cpu::FF, f[l].gu_row, gu[l], (int) f[l].n_embd);
+                fix_scales(b + f[l].up_off, (size_t) cpu::FF, f[l].gu_row, gu[l], (int) f[l].n_embd);
+                fix_scales(b + f[l].down_off, (size_t) cpu::H, f[l].d_row, dn[l], (int) f[l].n_ff);
+            }
+    }
+    constexpr int kT = 4;   // --spec 3: windows of up to four tokens
+    std::vector<std::vector<uint8_t>> act((size_t) kT, std::vector<uint8_t>(cpu::kNativeActBytes));
+    std::vector<cpu::ActQ> qact((size_t) kT);
+    std::vector<float> x((size_t) cpu::H);
+    for (int t = 0; t < kT; ++t) {
+        for (int i = 0; i < cpu::H; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t) * 0.031f);
+        cpu::native_quant_act(f[0], x.data(), act[(size_t) t].data());   // every type of the mix takes Q8_K activations
+        cpu::act_quant_any(x.data(), cpu::H, qact[(size_t) t]);
+    }
+    cpu::ExpertPool pool(workers, pin != 0, host != 0, cpu::PoolAffinity::All, tasks);
+    std::fprintf(stderr, "mix: %zu layers of H %d FF %d, mean expert %.0f bytes, %zu experts a layer = %.0f MiB; %s\n", L, cpu::H, cpu::FF,
+                 (double) sum_eb / (double) L, E, (double) total / 1048576.0, pool.placement_line().c_str());
+    const int maxn = cpu::ExpertPool::kMaxSplitMulti;
+    std::vector<cpu::ExpertJobMulti> jobs((size_t) maxn);
+    std::vector<float> out((size_t) maxn * cpu::MAXT * cpu::H);
+    std::vector<double> ms;
+    Rng rng(seed + 99);
+    uint64_t h = 1469598103934665603ull;
+    double bytes = 0, tot = 0;
+    long long n_exp = 0, n_tok = 0;
+    for (int c = 0; c < calls + warm; ++c) {
+        double win = 0;
+        for (size_t l = 0; l < L; ++l) {
+            int n = (int) std::lround(distinct + (rng.uni() - 0.5) * spread);
+            n = std::max(1, std::min(n, maxn));
+            for (int e = 0; e < n; ++e) {
+                cpu::ExpertJobMulti& j = jobs[(size_t) e];
+                j = cpu::ExpertJobMulti();
+                j.blob = arena + at[l] + (size_t) (rng.next() % E) * eb[l];
+                const double u = rng.uni();
+                j.nt = u < nt1 ? 1 : u < nt1 + (1.0 - nt1) * 0.6 ? 2 : u < nt1 + (1.0 - nt1) * 0.85 ? 3 : 4;
+                for (int t = 0; t < j.nt; ++t) {
+                    j.nact[t] = act[(size_t) t].data();
+                    j.act[t] = &qact[(size_t) t];
+                    j.out[t] = out.data() + ((size_t) e * cpu::MAXT + (size_t) t) * cpu::H;
+                }
+                if (c >= warm) { bytes += (double) f[l].bytes; ++n_exp; n_tok += j.nt; }
+            }
+            const double a = now_ms();
+            pool.run_split_multi_native(f[l], jobs.data(), n);
+            win += now_ms() - a;
+            if (sum && c < 4)
+                for (int e = 0; e < n; ++e)
+                    for (int t = 0; t < jobs[(size_t) e].nt; ++t) h = fnv(jobs[(size_t) e].out[t], sizeof(float) * (size_t) cpu::H, h);
+        }
+        if (c >= warm) { ms.push_back(win); tot += win; }
+    }
+    std::sort(ms.begin(), ms.end());
+    std::printf("mix %d workers host %d tasks %d: %zu windows, %.2f experts a layer, %.2f tokens an expert, ms per window median %.3f mean %.3f p10 %.3f p90 %.3f, %.2f GB/s\n",
+                workers, host, tasks, ms.size(), (double) n_exp / ((double) ms.size() * (double) L), (double) n_tok / (double) n_exp, ms[ms.size() / 2],
+                tot / (double) ms.size(), ms[ms.size() / 10], ms[ms.size() * 9 / 10], bytes / tot / 1e6);
+    if (sum) std::printf("hash %016llx\n", (unsigned long long) h);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    int readonly = 0, mt = 0, workers = 22, tasks = 0, host = 1, gu = 12, down = 7, calls = 3000, warm = 300, thp = 0, pin = 1, direct = 0, sum = 0;
+    int readonly = 0, mt = 0, workers = 22, tasks = 0, host = 1, gu = 12, down = 7, calls = 3000, warm = 300, thp = 0, pin = 1, direct = 0, sum = 0, mix = 0;
     double arena_mb = 6000, distinct = 7.7, nt1 = 0.78, spread = 6.0;
     uint64_t seed = 1;
     for (int i = 1; i < argc; ++i) {
@@ -129,11 +247,13 @@ int main(int argc, char** argv) {
         else if (a == "--pin") pin = std::atoi(val());
         else if (a == "--sum") sum = std::atoi(val());
         else if (a == "--direct") direct = 1;
+        else if (a == "--mix") mix = 1;
         else if (a == "--mt") mt = std::atoi(val());
         else if (a == "--readonly") readonly = std::atoi(val());
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (!cpu::cpu_avx2_ok()) { std::printf("bwg_pool_bench: no AVX2, skipped\n"); return 0; }
+    if (mix) return run_mix(workers, tasks, host, pin, arena_mb, calls, warm, distinct, spread, nt1, seed, sum);
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(gu, down, cpu::H, cpu::FF, f, err) || block_bytes(gu) == 0 || block_bytes(down) == 0) {
