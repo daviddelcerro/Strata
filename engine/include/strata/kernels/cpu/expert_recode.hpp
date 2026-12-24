@@ -22,8 +22,9 @@
 #include <cstddef>
 #include <cstdint>
 
-// The files of this feature are in the x86 pool only (not the Metal build's, whose Macs have no AVX2 anyway).
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__APPLE__)
+// The files of this feature are in the x86 pool only (not the Metal build's, whose Macs have no AVX2 anyway), and only in a build
+// with native experts.
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__APPLE__)
 #define STRATA_CPU_RECODE_BUILT 1
 #endif
 
