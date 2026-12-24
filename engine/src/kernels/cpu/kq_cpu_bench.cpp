@@ -9,6 +9,7 @@
 //
 // --part times only the gate/up rows (gu) or only the down rows (down); --hot K walks only K distinct expert blobs over and
 // over (K=1: one expert, cache-resident: the arithmetic and instruction throughput; the default walks --mb of blobs: DRAM).
+#include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 
@@ -32,7 +33,7 @@ namespace cpu = strata::kernels::cpu;
 
 namespace {
 
-constexpr int64_t kH = 2560, kFF = 640;
+constexpr int64_t kH = cpu::H, kFF = cpu::FF;   // the build's geometry (Flash-Next 2560 / 640, q4_lite 2048 / 512)
 constexpr int kMaxT = 8;
 
 int type_of(const std::string& s) {
