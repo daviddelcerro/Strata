@@ -49,6 +49,8 @@ struct CpuMoePolicyThresholds {
     double share_ceiling    = 0.95;   ///< Upper clamp for hybrid CPU+PCIe share before DMA-only jump
     double share_floor      = 0.10;   ///< Lower clamp for non-zero hybrid PCIe share
     int    batch_dma_max_rows = 4;    ///< Never drop CPU workers (pcie_frac=1.0) on wide batches where misses exceed staging_cap
+    bool   dma_rule           = false; ///< STRATA_PCIE_DMA_RULE=1 (opt-in): see CpuMoeMissPool::following()
+    int    n_layers           = 0;     ///< the MoE layers a window runs (dma_rule needs it for the misses per layer)
 };
 
 struct CpuMoeActivationInput {
@@ -104,8 +106,14 @@ public:
     double current_pcie_frac() const noexcept { return cur_pcie_frac_; }
     int    current_pcie_num()  const noexcept;
     int    updates()           const noexcept { return updates_; }
+    /// STRATA_PCIE_DMA_RULE=1 on a discrete card with a link >= 20 GB/s: PCIe alone is chosen by predicted time (pcie_dma_only_wins) and only
+    /// when two readings say so, the pool is read for as long as the engine runs, and PCIe alone is left for a few probe windows now and then.
+    /// Everywhere else, and without the switch, on_window is unchanged.
+    bool   following()         const noexcept { return follow_; }
+    bool   probing()           const noexcept { return probing_; }
 
-    void mark(double ms_run, int64_t jobs) noexcept;
+    /// `pcie_jobs`: the experts the GPU read over PCIe so far (used by following() only).
+    void mark(double ms_run, int64_t jobs, int64_t pcie_jobs = 0) noexcept;
 
     /// Call after each decode or batch window (C1, DFlash2/MTP verify, or C8/C16/C32 batch).
     /// Returns updated pcie_frac in [0.0, 1.0] when the split should change, or -1.0 when unchanged.
@@ -113,12 +121,16 @@ public:
     double on_window(double ms_run, int64_t jobs, double cur_frac,
                      double* out_tc_us, double* out_cpu_gbs,
                      bool* out_dma_won = nullptr,
-                     int active_batch_rows = 1) noexcept;
+                     int active_batch_rows = 1, int64_t pcie_jobs = 0) noexcept;
 
     void force_share(double pcie_frac) noexcept;
     void stop_calibration() noexcept { calib_on_ = false; }
 
 private:
+    double follow_window(double d_ms, int64_t d_jobs, int64_t d_pcie, double cur_frac, int rows,
+                         double* out_tc_us, double* out_cpu_gbs, bool* out_dma_won) noexcept;
+    void   clear_reading() noexcept;
+
     bool   dormant_          = true;
     bool   cpu_miss_enabled_ = false;
     bool   calib_on_         = false;
@@ -140,6 +152,19 @@ private:
     int64_t acc_rows_  = 0;
     int     acc_win_   = 0;
     int     updates_   = 0;
+
+    // following() only
+    bool    follow_    = false;
+    bool    dma_only_  = false;   ///< the share is 1.0 (between probes)
+    bool    probing_   = false;   ///< PCIe alone was chosen; these windows run the hybrid share to time the pool
+    int     dma_votes_ = 0;       ///< readings in a row that preferred PCIe alone
+    int     move_      = 0;       ///< direction (-1, +1) a reading wanted the share to move; the next must agree
+    int     probe_gap_ = 0;       ///< windows of PCIe alone before the next probe
+    int64_t mark_pcie_ = 0;
+    int64_t acc_pcie_  = 0;
+    double  hybrid_    = 0.0;     ///< the share of the last reading
+    double  last_tc_   = 0.0;
+    double  last_gbs_  = 0.0;
 };
 
 }  // namespace strata::core

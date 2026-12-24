@@ -20051,7 +20051,7 @@ int main(int argc, char** argv) {
             bool on = false;
             double link_gbps = 0.0;
             void sync() { on = impl != nullptr && impl->calibrating(); link_gbps = impl ? impl->link_gbs() : 0.0; }
-            void mark(double ms_run, int64_t jobs) { if (impl) impl->mark(ms_run, jobs); }
+            void mark(double ms_run, int64_t jobs, int64_t pcie_jobs) { if (impl) impl->mark(ms_run, jobs, pcie_jobs); }
         } pcie_auto{&cpu_moe_pool, false, o.pcie_probe_gbps};
         if (o.pcie_frac_auto && !all_experts_resident && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
@@ -20068,12 +20068,20 @@ int main(int argc, char** argv) {
             }
             strata::core::CpuMoePolicyThresholds thr{};
             thr.share_ceiling = pcie_share_max();
+            // STRATA_PCIE_DMA_RULE=1 (opt-in): PCIe alone only when it is predicted faster, after two readings, and never for good
+            const char* dma_rule = ::strata::program::RuntimeConfig::value("STRATA_PCIE_DMA_RULE");
+            thr.dma_rule = dma_rule != nullptr && std::atoi(dma_rule) != 0;
+            thr.n_layers = (int) g.n_layers;
             cpu_moe_pool.configure(
                 moe_plan, o.pcie_probe_gbps, avg_blob, o.batch,
                 drive.d.plan ? (int) drive.d.plan->staging_cap : 16,
                 spill_discrete_gpu(), strata::qwen_defaults_026(), k_rule_serve,
                 cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed, thr);
             pcie_auto.sync();
+            if (thr.dma_rule)
+                std::fprintf(stderr, "strata serve: STRATA_PCIE_DMA_RULE=1: %s\n", cpu_moe_pool.following()
+                                 ? "the PCIe share follows the CPU pool's speed for the whole run"
+                                 : "not used (it needs a discrete card with a link of 20 GB/s or more and the automatic PCIe share)");
         }
         // Universal online self-calibration after each decode or batch window (C1, DFlash2/MTP verify, AND C8/C16/C32 batch!).
         auto pcie_auto_step = [&](double& req_pcie_frac, int active_rows = 1) {
@@ -20081,14 +20089,15 @@ int main(int argc, char** argv) {
             double tc_us = 0.0, rate = 0.0;
             bool dma_won = false;
             const double nf = req_pcie_frac == o.pcie_frac
-                                  ? cpu_moe_pool.on_window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate, &dma_won, active_rows)
-                                  : (cpu_moe_pool.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
+                                  ? cpu_moe_pool.on_window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate, &dma_won, active_rows,
+                                                           drive.d.pcie_experts)
+                                  : (cpu_moe_pool.mark(drive.d.ms_run, drive.d.multi_misses, drive.d.pcie_experts), -1.0);
             pcie_auto.sync();
             if (nf < 0.0) return;
             std::fprintf(stderr, "strata serve: CpuMoeMissPool: CPU pool takes %.0f us/expert (%.1f GB/s), "
                                  "link %.1f GB/s (rows=%d) -> pcie_frac %.2f (was %.2f%s)\n",
                          tc_us, rate, pcie_auto.link_gbps, active_rows, nf, o.pcie_frac,
-                         dma_won ? "; fast PCIe DMA won" : "; --pcie-frac N or STRATA_CPU_EXPERTS=0|N overrides");
+                         dma_won ? "; fast PCIe DMA won" : cpu_moe_pool.probing() ? "; a few windows to time the CPU pool again" : "; --pcie-frac N or STRATA_CPU_EXPERTS=0|N overrides");
             o.pcie_frac = nf;
             req_pcie_frac = nf;
             std::printf("INFO pcie_frac=%.2f\n", nf);
@@ -20113,7 +20122,7 @@ int main(int argc, char** argv) {
                              gs.link_gbps, gs.pcie_frac);
             }
         };
-        const bool dc_pcie_ok = pcie_auto.on && n_stages == 1;
+        const bool dc_pcie_ok = pcie_auto.on && n_stages == 1 && !cpu_moe_pool.following();   // a share that keeps following is never stored
         auto fix_pcie_share = [&](double f) {
             cpu_moe_pool.force_share(f);
             pcie_auto.sync();
@@ -32546,7 +32555,7 @@ int main(int argc, char** argv) {
             const uint64_t file_bytes0 = src.file_read_bytes();
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t offload0 = drive.d.offload_entries;   // #588
-            pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);   // the prompt's windows are not the decode's
+            pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses, drive.d.pcie_experts);   // the prompt's windows are not the decode's
             if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
             // ======== --pipeline-windows 2: the decode windows with the two cards overlapped ========
             // Stage 0 (the first card) runs window K+1 while stage 1 verifies window K, on the guess that K is accepted
