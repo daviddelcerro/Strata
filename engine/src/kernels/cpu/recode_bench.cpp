@@ -10,7 +10,8 @@
 // Two rules decide the verdict, both at the largest thread count and one token:
 //   measured: the recoded IQ3_S expert must be at least 1.25x as fast (below 1.10x: no);
 //   indirect: GGUF IQ3_S rows under 30 GB/s leave room in the RAM, over 38 GB/s they do not.
-// The measured one wins; the indirect one is printed because it was set before the new rows existed.
+// The measured one wins; the indirect one is printed because it was set before the new rows existed.  IQ2_S has its own line:
+// its copies are 29% longer than its GGUF rows, so with many cores on two RAM channels they can gain nothing.
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/expert_recode.hpp"
@@ -130,7 +131,7 @@ int main(int argc, char** argv) {
     if (threads.empty()) threads.push_back(1);
     const int top = *std::max_element(threads.begin(), threads.end());
 
-    double ref_gain = 0, ref_gbs = 0;
+    double ref_gain = 0, ref_gbs = 0, iq2_gain = 0;
     bool same = true;
     std::vector<double> ram(threads.size(), 0);
     for (const std::string& name : split(types_arg)) {
@@ -228,6 +229,7 @@ int main(int argc, char** argv) {
                             *std::max_element(ma.begin(), ma.end()), (double) f.bytes / a / 1e6, b, *std::min_element(mbv.begin(), mbv.end()),
                             *std::max_element(mbv.begin(), mbv.end()), (double) r.bytes / b / 1e6, gain);
                 std::fflush(stdout);
+                if (type == 22 && th == top && nt == 1) iq2_gain = gain;
                 if (type == 21 && th == top && nt == 1) { ref_gain = gain; ref_gbs = (double) f.bytes / a / 1e6; }
             }
             cpu::restore_thread_affinity(before);
@@ -240,5 +242,8 @@ int main(int argc, char** argv) {
                 ref_gbs < 30 ? "go (under 30)" : ref_gbs > 38 ? "no-go (over 38)" : "undecided (30 to 38)");
     std::printf("VERDICT: %s (recoded IQ3_S at %d threads, 1 token: %.2fx; go from 1.25x, no-go under 1.10x)\n",
                 ref_gain >= 1.25 ? "GO" : ref_gain < 1.10 ? "NO-GO" : "WEAK", top, ref_gain);
+    if (iq2_gain > 0) std::printf("IQ2 rows: %s (IQ2_S %.2fx, same limits)\n", iq2_gain >= 1.25 ? "go too" : "leave them out", iq2_gain);
+    if (ref_gain >= 1.25)
+        std::printf("to try it: STRATA_CPU_RECODE_MIB=4096%s (MiB of extra RAM; 4 GiB stay free whatever you set)\n", iq2_gain >= 1.25 ? ":all" : "");
     return 0;
 }

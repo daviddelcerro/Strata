@@ -48,7 +48,12 @@ bool recode_cpu_ok(const char** why = nullptr);
 
 /// The layout of a recoded expert of a layer with layout `f`: each part whose type has a recoded form takes it, the
 /// other (IQ1_M, say) keeps its GGUF rows.  False when neither part has one or the layout is not a plain i-quant one.
-bool recode_fmt(const NativeFmt& f, NativeFmt& out);
+/// `types`: which formats take it.  A recoded IQ2 row is 29% (IQ2_S) to 61% (IQ2_XXS) longer than its GGUF row, so where the
+/// RAM and not the cores set the pace it can lose; recode_bench measures that.
+enum : unsigned { kRecodeIq3 = 1, kRecodeIq2 = 2, kRecodeAll = 3 };
+bool recode_fmt(const NativeFmt& f, NativeFmt& out, unsigned types = kRecodeAll);
+/// The value of STRATA_CPU_RECODE_MIB: "4096" (IQ3 rows only) or "4096:all" (IQ2 rows too).  False: off, or not understood.
+bool recode_parse_setting(const char* text, uint64_t& bytes, unsigned& types);
 
 /// `blocks` GGUF blocks -> recoded blocks.  False when a weight has a value the codes cannot hold; `dst` is then not
 /// to be used.  Plain scalar code, any thread.

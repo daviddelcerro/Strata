@@ -5907,11 +5907,12 @@ namespace {
 void recode_store_start(ExpertDispatch& d, const strata::kernels::cpu::ExpertLayout& lay) {
     d.recode_asked = true;
     const char* v = std::getenv("STRATA_CPU_RECODE_MIB");
-    const long long mib = v != nullptr ? std::atoll(v) : 0;
-    if (mib <= 0) return;
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) return;
     const auto off = [](const std::string& why) {
         std::fprintf(stderr, "strata generate: STRATA_CPU_RECODE_MIB: off, %s\n", why.c_str());
     };
+    strata::kernels::cpu::RecodeStoreOptions opt;
+    if (!strata::kernels::cpu::recode_parse_setting(v, opt.cap_bytes, opt.types)) return off("it takes MiB, or MiB:all, such as 4096");
     const auto* arena = dynamic_cast<const ArenaExpertSource*>(d.src);
     if (arena == nullptr || !arena->mapped()) return off("it needs the expert arena (every expert in RAM)");
     if (!lay.native || lay.fmt.empty()) return off("the experts are not GGUF rows");
@@ -5920,8 +5921,6 @@ void recode_store_start(ExpertDispatch& d, const strata::kernels::cpu::ExpertLay
 #endif
     static std::atomic<bool> taken{false};
     if (taken.exchange(true)) return off("another part of the model has it");
-    strata::kernels::cpu::RecodeStoreOptions opt;
-    opt.cap_bytes = (uint64_t) mib << 20;
     opt.blob = [arena](int64_t l, int64_t e) { return arena->blob_at(l, e); };
     opt.available_ram = [](uint64_t& bytes) {
         detail::HostMemory m;
@@ -5938,7 +5937,7 @@ void recode_store_start(ExpertDispatch& d, const strata::kernels::cpu::ExpertLay
     if (s == nullptr) return off(why);
     d.recode_held.reserve(64);
     d.recode = std::shared_ptr<strata::kernels::cpu::RecodeStore>(std::move(s));
-    std::fprintf(stderr, "strata generate: recoded CPU experts: on, at most %lld MiB, 4 GiB of RAM are kept free\n", mib);
+    std::fprintf(stderr, "strata generate: recoded CPU experts: on, at most %s MiB, 4 GiB of RAM are kept free\n", v);
 }
 
 void recode_let_go(ExpertDispatch& d) {

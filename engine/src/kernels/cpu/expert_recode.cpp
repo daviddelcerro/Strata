@@ -28,7 +28,6 @@ uint8_t code_of(int type, int mag) {
 
 uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
-uint64_t rd64(const void* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
 // the codebooks with every magnitude byte replaced by its code
 struct CodeTables {
@@ -256,8 +255,26 @@ bool recode_blocks_equal(int type, const uint8_t* src, size_t blocks, const uint
     }
 }
 
-bool recode_fmt(const NativeFmt& f, NativeFmt& out) {
-    const bool gu = recode_type_supported(f.gu_type), dn = recode_type_supported(f.d_type);
+bool recode_parse_setting(const char* text, uint64_t& bytes, unsigned& types) {
+    bytes = 0;
+    types = kRecodeIq3;
+    if (text == nullptr) return false;
+    uint64_t mib = 0;
+    const char* p = text;
+    for (; *p >= '0' && *p <= '9'; ++p) {
+        mib = mib * 10 + (uint64_t) (*p - '0');
+        if (mib > (uint64_t{1} << 30)) return false;
+    }
+    if (p == text || mib == 0) return false;
+    if (std::strcmp(p, ":all") == 0) types = kRecodeAll;
+    else if (*p != '\0') return false;
+    bytes = mib << 20;
+    return true;
+}
+
+bool recode_fmt(const NativeFmt& f, NativeFmt& out, unsigned types) {
+    const auto wanted = [&](int t) { return recode_type_supported(t) && (types & (four_bit(t) ? kRecodeIq3 : kRecodeIq2)) != 0; };
+    const bool gu = wanted(f.gu_type), dn = wanted(f.d_type);
     if ((!gu && !dn) || f.tail_off != 0 || f.n_embd <= 0 || f.n_ff <= 0 || f.n_embd % 256 != 0 || f.n_ff % 256 != 0 ||
         f.n_embd > kRecodeMaxRow || f.n_ff > kRecodeMaxRow)
         return false;

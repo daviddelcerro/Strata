@@ -1,6 +1,6 @@
 // include/strata/kernels/cpu/expert_recode_store.hpp - recoded copies (expert_recode.hpp) of the experts the CPU computes most.
 //
-// STRATA_CPU_RECODE_MIB=N (off when unset or 0) lets the engine keep up to N MiB of such copies beside the expert arena.  The
+// STRATA_CPU_RECODE_MIB=N (off when unset or 0; "N:all" takes the IQ2 rows too) lets the engine keep up to N MiB of such copies beside the expert arena.  The
 // arena is untouched and stays the only complete set: an expert without a copy is computed from its GGUF rows, with the same bits.
 //
 // Two threads.  The dispatch thread asks for a copy (`acquire`), counts every expert it gives the CPU, and lets the copies go
@@ -29,6 +29,7 @@ namespace strata::kernels::cpu {
 
 struct RecodeStoreOptions {
     uint64_t cap_bytes = 0;                        ///< the copies never hold more than this
+    unsigned types = kRecodeAll;                   ///< the formats that take the recoded form
     uint64_t keep_free_bytes = uint64_t{4} << 30;  ///< available RAM that is never used; below it copies are given back
     int duty = 4;                                  ///< while the CPU decodes, the worker sleeps duty - 1 times as long as it works
     bool low_priority = true;                      ///< the worker gives way to every other thread (off in the test, which has few CPUs)

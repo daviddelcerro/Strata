@@ -79,10 +79,10 @@ std::unique_ptr<RecodeStore> RecodeStore::create(const std::vector<NativeFmt>& l
     s->can_.assign(layers.size(), 0);
     bool any = false;
     for (size_t l = 0; l < layers.size(); ++l) {
-        s->can_[l] = recode_fmt(layers[l], s->rec_[l]) ? 1 : 0;
+        s->can_[l] = recode_fmt(layers[l], s->rec_[l], opt.types) ? 1 : 0;
         any = any || s->can_[l] != 0;
     }
-    if (!any) { why = "no layer has IQ2 or IQ3 experts in the packed layout"; return nullptr; }
+    if (!any) { why = "no layer has experts of the asked formats in the packed layout"; return nullptr; }
     const size_t n = layers.size() * (size_t) n_expert;
     s->table_ = std::make_unique<std::atomic<Copy*>[]>(n);
     s->count_ = std::make_unique<std::atomic<uint32_t>[]>(n);

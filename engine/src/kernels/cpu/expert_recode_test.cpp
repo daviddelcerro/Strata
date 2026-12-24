@@ -167,6 +167,16 @@ int main() {
     odd.tail_off = f.bytes;
     check(!cpu::recode_fmt(odd, r), "a blob with a tail must be refused");
     check(!cpu::recode_type_supported(29) && !cpu::recode_type_supported(12), "types without a recoded form");
+    cpu::NativeFmt mixed;
+    check(cpu::native_fmt(22, 21, kEmbd, kFfn, mixed, err), err);
+    check(cpu::recode_fmt(mixed, r, cpu::kRecodeIq3) && r.gu_type == 22 && r.d_type == cpu::kRecodeTypeBase + 21, "IQ3 only: the IQ2 rows stay");
+    check(!cpu::recode_fmt(mixed, r, 0), "no format asked for");
+    uint64_t bytes = 0;
+    unsigned types = 0;
+    check(cpu::recode_parse_setting("4096", bytes, types) && bytes == uint64_t{4} << 30 && types == cpu::kRecodeIq3, "setting: 4096");
+    check(cpu::recode_parse_setting("512:all", bytes, types) && bytes == uint64_t{512} << 20 && types == cpu::kRecodeAll, "setting: 512:all");
+    for (const char* bad : {"", "0", "-1", "4G", "4096:", "4096:iq", ":all", "99999999999999999999"})
+        check(!cpu::recode_parse_setting(bad, bytes, types), std::string("setting refused: ") + bad);
     std::printf("expert_recode_test: %d type pairs, %lld floats compared, %d failures\n", pairs, compared, failures);
     return failures == 0 ? 0 : 1;
 }
