@@ -28,6 +28,7 @@
 #endif
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
+#include "strata/kernels/cpu/expert_recode_store.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -661,6 +662,14 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+#if defined(STRATA_CPU_RECODE_BUILT)
+    /// STRATA_CPU_RECODE_MIB (off when unset): recoded copies of the experts the CPU computes most.  Made by the first
+    /// window; `recode_held` are the copies this layer's jobs read, let go once the pool has run.
+    std::shared_ptr<strata::kernels::cpu::RecodeStore> recode;
+    std::vector<strata::kernels::cpu::RecodeStore::Copy*> recode_held;
+    bool recode_asked = false;
+    int64_t recode_windows = 0;
+#endif
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;

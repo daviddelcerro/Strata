@@ -5900,6 +5900,54 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+#if defined(STRATA_CPU_RECODE_BUILT)
+namespace {
+// STRATA_CPU_RECODE_MIB=N: the store of recoded CPU experts for this dispatch, or none.  Only for the expert arena (every
+// expert in RAM at a fixed address, its bytes never change) and for one dispatch of the process: the cap is the process's.
+void recode_store_start(ExpertDispatch& d, const strata::kernels::cpu::ExpertLayout& lay) {
+    d.recode_asked = true;
+    const char* v = std::getenv("STRATA_CPU_RECODE_MIB");
+    const long long mib = v != nullptr ? std::atoll(v) : 0;
+    if (mib <= 0) return;
+    const auto off = [](const std::string& why) {
+        std::fprintf(stderr, "strata generate: STRATA_CPU_RECODE_MIB: off, %s\n", why.c_str());
+    };
+    const auto* arena = dynamic_cast<const ArenaExpertSource*>(d.src);
+    if (arena == nullptr || !arena->mapped()) return off("it needs the expert arena (every expert in RAM)");
+    if (!lay.native || lay.fmt.empty()) return off("the experts are not GGUF rows");
+#if defined(STRATA_HAVE_Q4S)
+    if (lay.sk) return off("the experts are not GGUF rows");
+#endif
+    static std::atomic<bool> taken{false};
+    if (taken.exchange(true)) return off("another part of the model has it");
+    strata::kernels::cpu::RecodeStoreOptions opt;
+    opt.cap_bytes = (uint64_t) mib << 20;
+    opt.blob = [arena](int64_t l, int64_t e) { return arena->blob_at(l, e); };
+    opt.available_ram = [](uint64_t& bytes) {
+        detail::HostMemory m;
+        if (!detail::host_available_memory(m)) return false;
+        bytes = std::min(m.available, m.commit);
+        return true;
+    };
+    opt.on_worker_start = [] {   // off the host's core, which a new thread inherits on Linux, and off the pool workers' CPUs
+        if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+        strata::aux_cpus::pin_current_thread();
+    };
+    std::string why;
+    std::unique_ptr<strata::kernels::cpu::RecodeStore> s = strata::kernels::cpu::RecodeStore::create(lay.fmt, d.n_expert, std::move(opt), why);
+    if (s == nullptr) return off(why);
+    d.recode_held.reserve(64);
+    d.recode = std::shared_ptr<strata::kernels::cpu::RecodeStore>(std::move(s));
+    std::fprintf(stderr, "strata generate: recoded CPU experts: on, at most %lld MiB, 4 GiB of RAM are kept free\n", mib);
+}
+
+void recode_let_go(ExpertDispatch& d) {
+    for (auto* c : d.recode_held) strata::kernels::cpu::RecodeStore::release(c);
+    d.recode_held.clear();
+}
+}  // namespace
+#endif
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
@@ -5946,6 +5994,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
+#if defined(STRATA_CPU_RECODE_BUILT)
+    if (!d.recode_asked) recode_store_start(d, lay);
+    if (d.recode != nullptr) {
+        recode_let_go(d);   // (what a failed window left)
+        d.recode->begin_layer(d.layers);
+        if (d.layers == 0 && (++d.recode_windows == 2000 || d.recode_windows % 20000 == 0))
+            std::fprintf(stderr, "strata generate: %s\n", d.recode->summary().c_str());
+    }
+#endif
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
@@ -6413,6 +6470,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     nj.fmt = &f;
                     ++d.cold_zc;
                 }
+#if defined(STRATA_CPU_RECODE_BUILT)
+                else if (d.recode != nullptr) {   // its recoded copy, when there is one: the same bits, fewer steps
+                    if (strata::kernels::cpu::RecodeStore::Copy* c = d.recode->acquire(d.layers, e)) {
+                        d.recode_held.push_back(c);
+                        nj.blob = c->data;
+                        nj.fmt = d.recode->fmt(d.layers);
+                    }
+                }
+#endif
             }
             if (d.jobs_multi[(size_t) jo].nt == MAXT) {
                 // a window of 9..16 rows routes more than MAXT tokens to this expert: the kernels and the pool's scratch
@@ -6488,6 +6554,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
+#if defined(STRATA_CPU_RECODE_BUILT)
+    if (d.recode != nullptr) recode_let_go(d);
+#endif
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)

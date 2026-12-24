@@ -503,7 +503,7 @@ macro(strata_cpu_native_experts)
   endif()
   if(STRATA_CPU_X86)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
-                                             src/kernels/cpu/expert_recode.cpp src/kernels/cpu/recode_avx2.cpp
+                                             src/kernels/cpu/expert_recode.cpp src/kernels/cpu/expert_recode_store.cpp src/kernels/cpu/recode_avx2.cpp
                                              src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
                                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
@@ -682,6 +682,10 @@ macro(strata_cpu_native_experts)
     add_test(NAME expert_recode_test_${_v} COMMAND ${CMAKE_COMMAND} -E env ${_e} $<TARGET_FILE:expert_recode_test>)
     set_tests_properties(expert_recode_test_${_v} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   endforeach()
+  add_executable(expert_recode_store_test src/kernels/cpu/expert_recode_store_test.cpp)
+  target_link_libraries(expert_recode_store_test PRIVATE strata_kernels_cpu)
+  add_test(NAME expert_recode_store_test COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx2 $<TARGET_FILE:expert_recode_store_test>)
+  set_tests_properties(expert_recode_store_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # the recoded i-quant experts (expert_recode.hpp) against the GGUF rows on this computer, with a go / no-go line: no model, no GPU
   add_executable(recode_bench src/kernels/cpu/recode_bench.cpp)
   target_link_libraries(recode_bench PRIVATE strata_kernels_cpu)

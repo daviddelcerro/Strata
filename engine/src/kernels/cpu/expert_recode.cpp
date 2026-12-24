@@ -102,60 +102,79 @@ void chunk_codes(int type, const uint8_t* b, int h, const CodeTables& T, uint64_
     }
 }
 
-// the check's own decoders: signed weights and one integer scale per 16 weights, from each form
+// the check's own decoders, written apart from the encoder: signed weights and one integer scale per 16 weights, from each form
 template <int type>
-void source_weights(const uint8_t* b, int16_t* w, uint8_t* sc) {
-    for (int i = 0; i < 256; ++i) {
-        const int h = i / 32, g8 = i / 8, g4 = i / 4;
-        int mag, neg, s;
+void source_weights(const uint8_t* b, int8_t* w, uint8_t* sc) {
+    for (int g8 = 0; g8 < 32; ++g8) {   // 8 weights: their magnitudes and their sign byte
+        const int h = g8 / 4, k = g8 % 4;
+        uint8_t mag[8];
+        int neg, s0, s1;
         if constexpr (type == 16) {
-            const uint8_t* q = b + 2 + 8 * h;
-            const uint32_t u = rd32(q + 4);
-            mag = ((const uint8_t*) &iq2xxs_grid[q[g8 % 4]])[i % 8];
-            neg = (ksigns_iq2xs[(u >> (7 * (g8 % 4))) & 127] >> (i % 8)) & 1;
-            s = (int) (u >> 28);
+            const uint32_t u = rd32(b + 6 + 8 * h);
+            std::memcpy(mag, &iq2xxs_grid[b[2 + 8 * h + k]], 8);
+            neg = ksigns_iq2xs[(u >> (7 * k)) & 127];
+            s0 = s1 = (int) (u >> 28);
         } else if constexpr (type == 17) {
             const uint16_t u = rd16(b + 2 + 2 * g8);
-            mag = ((const uint8_t*) &iq2xs_grid[u & 511])[i % 8];
-            neg = (ksigns_iq2xs[u >> 9] >> (i % 8)) & 1;
-            s = (b[66 + h] >> (4 * ((i / 16) % 2))) & 15;
+            std::memcpy(mag, &iq2xs_grid[u & 511], 8);
+            neg = ksigns_iq2xs[u >> 9];
+            s0 = b[66 + h] & 15;
+            s1 = b[66 + h] >> 4;
         } else if constexpr (type == 22) {
-            mag = ((const uint8_t*) &iq2s_grid[b[2 + g8] | (((b[66 + h] >> (2 * (g8 % 4))) & 3) << 8)])[i % 8];
-            neg = (b[34 + g8] >> (i % 8)) & 1;
-            s = (b[74 + h] >> (4 * ((i / 16) % 2))) & 15;
+            std::memcpy(mag, &iq2s_grid[b[2 + g8] | (((b[66 + h] >> (2 * k)) & 3) << 8)], 8);
+            neg = b[34 + g8];
+            s0 = b[74 + h] & 15;
+            s1 = b[74 + h] >> 4;
         } else if constexpr (type == 18) {
             const uint32_t u = rd32(b + 66 + 4 * h);
-            mag = ((const uint8_t*) &iq3xxs_grid[b[2 + g4]])[i % 4];
-            neg = (ksigns_iq2xs[(u >> (7 * (g8 % 4))) & 127] >> (i % 8)) & 1;
-            s = (int) (u >> 28);
+            std::memcpy(mag, &iq3xxs_grid[b[2 + 2 * g8]], 4);
+            std::memcpy(mag + 4, &iq3xxs_grid[b[3 + 2 * g8]], 4);
+            neg = ksigns_iq2xs[(u >> (7 * k)) & 127];
+            s0 = s1 = (int) (u >> 28);
         } else {
-            mag = ((const uint8_t*) &iq3s_grid[b[2 + g4] | (((b[66 + h] >> (g4 % 8)) & 1) << 8)])[i % 4];
-            neg = (b[74 + g8] >> (i % 8)) & 1;
-            s = (b[106 + h / 2] >> (4 * (h % 2))) & 15;
+            const int hi = b[66 + h] >> (2 * k);
+            std::memcpy(mag, &iq3s_grid[b[2 + 2 * g8] | ((hi & 1) << 8)], 4);
+            std::memcpy(mag + 4, &iq3s_grid[b[3 + 2 * g8] | ((hi & 2) << 7)], 4);
+            neg = b[74 + g8];
+            s0 = s1 = (b[106 + h / 2] >> (4 * (h % 2))) & 15;
         }
-        w[i] = (int16_t) ((mag ^ -neg) + neg);   // (no branch: the signs are random)
-        if (i % 16 == 0) sc[i / 16] = (uint8_t) s;
+        for (int i = 0; i < 8; ++i) {
+            const int n = -((neg >> i) & 1);
+            w[8 * g8 + i] = (int8_t) ((mag[i] ^ n) - n);
+        }
+        if (k == 0) {
+            sc[2 * h] = (uint8_t) s0;
+            sc[2 * h + 1] = (uint8_t) s1;
+        }
     }
 }
 
 template <int type>
-void recoded_weights(const uint8_t* r, int16_t* w, uint8_t* sc) {
+void recoded_weights(const uint8_t* r, int8_t* w, uint8_t* sc) {
     if constexpr (four_bit(type)) {
-        static constexpr int k3s[16] = {1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15};
-        static constexpr int k3x[16] = {4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62};
-        const int* m = type == 21 ? k3s : k3x;
-        for (int i = 0; i < 256; ++i) w[i] = (int16_t) m[(r[6 + 32 * (i / 64) + i % 32] >> (4 * ((i / 32) % 2))) & 15];
+        static constexpr int8_t k3s[16] = {1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15};
+        static constexpr int8_t k3x[16] = {4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62};
+        const int8_t* m = type == 21 ? k3s : k3x;
+        for (int g = 0; g < 4; ++g)
+            for (int k = 0; k < 32; ++k) {
+                const uint8_t v = r[6 + 32 * g + k];
+                w[64 * g + k] = m[v & 15];
+                w[64 * g + 32 + k] = m[v >> 4];
+            }
         for (int k = 0; k < 16; ++k) sc[k] = (r[2 + k / 4] >> (4 * ((k / 2) % 2))) & 15;
     } else {
-        static constexpr int kSigned[8] = {8, 25, 43, 0, -8, -25, -43, 0};
+        static constexpr int8_t m[8] = {8, 25, 43, 0, -8, -25, -43, 0};
         const uint8_t* v = r + 10;
-        for (int i = 0; i < 256; ++i) {
-            const int h = i / 32, k = i % 32;
-            int c;
-            if (h < 6) c = (v[32 * (h / 2) + k] >> (3 * (h % 2))) & 7;
-            else if (h == 6) c = (v[k] >> 6) | (((v[32 + k] >> 6) & 1) << 2);
-            else c = (v[64 + k] >> 6) | ((v[32 + k] >> 7) << 2);
-            w[i] = (int16_t) kSigned[c];
+        for (int k = 0; k < 32; ++k) {
+            const int a = v[k], b = v[32 + k], c = v[64 + k];
+            w[k] = m[a & 7];
+            w[32 + k] = m[(a >> 3) & 7];
+            w[64 + k] = m[b & 7];
+            w[96 + k] = m[(b >> 3) & 7];
+            w[128 + k] = m[c & 7];
+            w[160 + k] = m[(c >> 3) & 7];
+            w[192 + k] = m[(a >> 6) | ((b >> 4) & 4)];
+            w[224 + k] = m[(c >> 6) | ((b >> 5) & 4)];
         }
         for (int k = 0; k < 16; ++k) sc[k] = (r[2 + k / 2] >> (4 * (k % 2))) & 15;
     }
@@ -165,7 +184,7 @@ template <int type>
 bool equal_blocks(const uint8_t* src, size_t blocks, const uint8_t* rec) {
     const size_t sb = recode_source_block_bytes(type), rb = recode_block_bytes(type);
     for (size_t n = 0; n < blocks; ++n, src += sb, rec += rb) {
-        int16_t a[256], b[256];
+        int8_t a[256], b[256];
         uint8_t sa[16], s2[16];
         source_weights<type>(src, a, sa);
         recoded_weights<type>(rec, b, s2);
