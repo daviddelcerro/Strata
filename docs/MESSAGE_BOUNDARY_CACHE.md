@@ -7,18 +7,80 @@ The final cached state no longer matches, and the nearest periodic checkpoint
 may be far behind. The engine then rereads history it already processed.
 
 This opt-in change saves one checkpoint at the previous turn boundary, before
-the final short message. It uses the existing bounded cache and leaves normal
-token and image-prefix validation in charge of reuse.
+the final message. Normal token and image-prefix validation stays in charge of
+reuse.
 
 ## Use and limits
 
 Set `STRATA_CACHE_MESSAGE_BOUNDARY=1` before starting the engine.
 It is off by default, requires prompt caching and a valid turn token, and
-only selects prefixes of at least 8,192 tokens with a tail of at most 1,024.
+takes a last message of at most 16,384 tokens. The prefix has no smallest size
+when the request continues the live conversation; otherwise it needs 8,192 tokens.
 Layer-split execution is excluded (`multi_gpu`); helper-expert GPUs still work.
-It can split prefill chunks and add snapshot cost to a fresh request.
+
+What it costs a request: one more copy of the running state, and one more part
+to read. With one new message in a live conversation that part is a few tokens;
+several new messages, or a fresh prompt, split a batched read.
+
+**A slot of its own.** One message checkpoint is kept at a time, beside the
+`--prompt-cache` count, so it takes the RAM of one more checkpoint (also in every
+parked conversation). The ordinary checkpoints kept are the same as without it.
+Before, it was marked as the tail checkpoint: once the cache was full, the turn
+checkpoint saved later in the same request replaced it, and the switch had no
+effect on a long conversation. The Intel (SYCL) engine still works the old way,
+with 8,192 tokens as the smallest prefix.
+
+## Clients that rewrite their history: `STRATA_CACHE_LEARNED_CUT=1`
+
+Some clients change what they already sent: a block of details that moves along
+with the last message, or old tool results that are shortened after a few turns.
+The prompt then differs from the one before in front of the last turn checkpoint,
+and the engine resumes far back. These clients tend to do it in the same place
+each time.
+
+With this switch the engine compares each prompt with the previous one of the same
+conversation. After two rewrites at about the same distance from the end (counted
+in turns) it saves one more checkpoint in front of that place, so the next rewrite
+resumes there. For a client that only appends it does nothing. A checkpoint that
+turned out useless doubles the number of rewrites it waits for, and four prompts
+without a rewrite stop it. It remembers the last prompt of eight conversations.
+Off by default; one GPU only (no `--layer-split`), not in the Intel (SYCL) engine.
+
+A cut costs one more part to read and one copy of the running state. The newest
+learned checkpoint is kept beside the `--prompt-cache` count; older ones use only
+the room it has left. Splitting the read can change floating-point results, as the
+other checkpoint cuts do. If a message checkpoint, the system prompt's or a pinned
+one falls on the same place, no second one is saved.
+
+**Simulated, not measured on a GPU:** 20 synthetic conversations of 60 requests per
+pattern, replayed through the engine's checkpoint rules. Tokens read again per request
+(tokens that were in the prompt before and were read once more):
+
+| Client | Neither | Message boundary | Learned cut | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Only appends | 0 | 0 | 0 | 0 |
+| Edits the last message in 25% of the requests | 270 | 4 | 239 | 4 |
+| Goes back 1-6 messages in 25% | 644 | 592 | 603 | 568 |
+| A block that moves with the last message | 8,103 | 1,381 | 181 | 82 |
+| Tool results shortened after 6 turns | 6,885 | 6,885 | 165 | 165 |
+| A rewrite at a random depth each time | 7,089 | 6,495 | 6,831 | 6,285 |
+
+`learned_cut_test` replays patterns like these, `conv_cache_test` the retention.
+
+**Does it pay for your client?** Look in the engine log:
+
+```text
+strata serve: learned cut: checkpoint at 15234 of 18011 tokens, in front of where this client rewrote its history before
+strata serve: learned cut: resumed from it at 15234; without it from 7131: 8103 fewer tokens to read (9 of 11 cuts used)
+```
+
+The first line is the cost, the second the gain. No lines: the client does not
+rewrite its history, or never in the same place twice, and the switch does nothing.
+Many first lines and few second ones: turn it off.
 
 ## Validation environment
+
+This section and the next are about the message boundary as first added, before its own slot.
 
 - Two modified RTX 3080 20 GB cards; CUDA SM86, CUDA 13.1, Linux.
 - Intel Xeon E5-2686 v4 (18 cores / 36 threads), about 94 GiB usable RAM.

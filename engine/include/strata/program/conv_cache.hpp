@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace strata::program::conv_cache {
 
@@ -122,6 +123,31 @@ inline bool park_gain_skip(int64_t live_n, size_t park_held, int64_t park_gain, 
     const uint64_t ln = (uint64_t) live_n;
     const uint64_t ph = (uint64_t) park_held;
     return ln <= ph || (ln - ph) < (uint64_t) park_gain;
+}
+
+/// What an opt-in extra checkpoint is (ConversationCheckpoint::side; 0: an ordinary one).
+enum Side : uint8_t { kSideNone = 0, kSideMessage = 1, kSideLearned = 2 };
+
+/// The item to drop from a chain that also holds extra checkpoints; `n`: nothing has to leave.  An extra one never costs
+/// the chain an ordinary one: `ordinary(at)` - the policy above, given the places of the ordinary items - is asked only
+/// when these alone are over the cap, so it decides what it decides without them.  The message checkpoint
+/// (STRATA_CACHE_MESSAGE_BOUNDARY, one alive: its save drops the old one) and the newest learned one
+/// (STRATA_CACHE_LEARNED_CUT) stay beside the cap; older learned ones only use what room the cap has left.
+template <class Policy>
+inline size_t victim_beside(const uint8_t* side, const uint64_t* stamps, size_t n, int64_t cap, Policy ordinary) {
+    std::vector<size_t> at;
+    size_t newest = n, oldest = n;
+    int64_t learned = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (side[i] == kSideNone) at.push_back(i);
+        if (side[i] != kSideLearned) continue;
+        ++learned;
+        if (newest == n || stamps[i] > stamps[newest]) newest = i;
+        if (oldest == n || stamps[i] < stamps[oldest]) oldest = i;
+    }
+    if (learned > 1 && (int64_t) at.size() + learned - 1 > cap) return oldest;
+    if ((int64_t) at.size() <= cap) return n;
+    return at[ordinary(at)];
 }
 
 /// --prompt-cache-spread: the item whose removal leaves the smallest gap for its distance from the newest, so the kept

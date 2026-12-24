@@ -186,6 +186,7 @@
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
+#include "strata/program/learned_cut.hpp"
 #include "strata/program/message_boundary.hpp"
 #include "strata/program/reply_branch.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -3047,7 +3048,7 @@ public:
     }
 private:
     static void clear_marks(ConvCheckpoint& c) {
-        c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0;
+        c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.side = 0; c.dev_tag = 0;
         for (ConvCheckpoint& part : c.stage_parts) clear_marks(part);
     }
     bool on_;
@@ -18471,6 +18472,7 @@ int main(int argc, char** argv) {
         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env());
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
+        strata::program::LearnedCut learned_cut;   // STRATA_CACHE_LEARNED_CUT=1: where this client rewrites its history
         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
         // checkpoints taken inside it
         ConvCheckpoint::PromptPlan seg_plan;
@@ -19543,13 +19545,15 @@ int main(int argc, char** argv) {
             return false;
         };
         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
-        auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
+        auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false,
+                                 uint8_t side = strata::program::conv_cache::kSideNone) -> bool {
             ckpt_why.clear();
             if (o.prompt_cache <= 0 || L < 1) return true;
             for (ConvCheckpoint& c : checks)
                 if ((int64_t) c.ids.size() == L) {
                     c.used = ++check_clock;
                     if (!as_tail && L == tail_ckpt_len) tail_ckpt_len = -1;   // a periodic one lands here: a normal item now
+                    if (side == strata::program::conv_cache::kSideNone) c.side = side;   // (an extra one is an ordinary one now)
                     return true;
                 }
             ConvCheckpoint c = parts == nullptr ? ckpt_pool.take() : ConvCheckpoint{};   // (STRATA_CKPT_POOL)
@@ -19672,35 +19676,49 @@ int main(int argc, char** argv) {
             } else if (L == tail_ckpt_len) {
                 tail_ckpt_len = -1;   // the flagged tail was dropped and a normal checkpoint takes its length
             }
+            c.side = side;
+            if (side == strata::program::conv_cache::kSideMessage) {   // one at a time: the previous request's goes
+                auto old = [&](const ConvCheckpoint& k) { return k.side == side && !k.pinned; };
+                if (ckpt_pool.on())
+                    ckpt_pool.erase_if(checks, old);
+                else
+                    checks.erase(std::remove_if(checks.begin(), checks.end(), old), checks.end());
+            }
             checks.push_back(std::move(c));
             const Clock::time_point te0 = Clock::now();
             const size_t before_evict = checks.size();
             while ((int) checks.size() > o.prompt_cache) {
-                std::vector<uint64_t> stamps;
-                std::vector<char> is_tail;
-                stamps.reserve(checks.size());
+                std::vector<uint8_t> sides;
+                std::vector<uint64_t> used;
                 for (const ConvCheckpoint& k : checks) {
-                    stamps.push_back(k.used);
-                    is_tail.push_back(tail_ckpt_len >= 0 && (int64_t) k.ids.size() == tail_ckpt_len);
+                    sides.push_back(k.pinned ? (uint8_t) strata::program::conv_cache::kSideNone : k.side);
+                    used.push_back(k.used);
                 }
-                // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
-                std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
-                for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
-                // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
-                std::unique_ptr<bool[]> pin_flags;
-                for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
-                        pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
-                        break;
+                // the retention policy over the ordinary checkpoints (`at`: their places; without an opt-in extra one, all)
+                const auto policy = [&](const std::vector<size_t>& at) {
+                    std::vector<uint64_t> stamps;
+                    std::vector<int64_t> lens;
+                    // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
+                    std::unique_ptr<bool[]> tail_flags(new bool[at.size()]);
+                    // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
+                    std::unique_ptr<bool[]> pin_flags;
+                    for (size_t i = 0; i < at.size(); ++i) {
+                        const ConvCheckpoint& k = checks[at[i]];
+                        stamps.push_back(k.used);
+                        lens.push_back((int64_t) k.ids.size());
+                        tail_flags[i] = tail_ckpt_len >= 0 && (int64_t) k.ids.size() == tail_ckpt_len;
+                        if (k.pinned && !pin_flags) pin_flags.reset(new bool[at.size()]());
+                        if (k.pinned) pin_flags[i] = true;
                     }
-                std::vector<int64_t> lens;
-                for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
-                const size_t victim = o.prompt_cache_spread
-                    ? strata::program::conv_cache::spread_victim(lens.data(), stamps.data(), stamps.size(),
-                                                                 o.prompt_cache, tail_flags.get(), pin_flags.get())
-                    : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
-                                                                   tail_flags.get(), pin_flags.get());
+                    return o.prompt_cache_spread
+                        ? strata::program::conv_cache::spread_victim(lens.data(), stamps.data(), stamps.size(),
+                                                                     o.prompt_cache, tail_flags.get(), pin_flags.get())
+                        : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
+                                                                       tail_flags.get(), pin_flags.get());
+                };
+                const size_t victim = strata::program::conv_cache::victim_beside(sides.data(), used.data(), checks.size(),
+                                                                                 o.prompt_cache, policy);
+                if (victim == checks.size()) break;   // only extra ones are over the cap
                 ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
@@ -28949,7 +28967,9 @@ int main(int argc, char** argv) {
                         const size_t chain_mib = slot_ckpt_chain_mib_env();
                         std::vector<strata::program::CheckpointBudgetItem> items;
                         items.reserve(checks.size());
+                        size_t extra = 0;   // (the opt-in extra ones do not count against --prompt-cache)
                         for (const ConvCheckpoint& k : checks) {
+                            extra += k.side != strata::program::conv_cache::kSideNone;
                             strata::program::CheckpointBudgetItem it;
                             it.bytes = k.bytes();
                             it.used = k.used;
@@ -28957,7 +28977,7 @@ int main(int argc, char** argv) {
                             items.push_back(it);
                         }
                         const std::vector<size_t> victims =
-                            strata::program::checkpoint_budget_victims(items, (size_t) std::max(0, o.prompt_cache),
+                            strata::program::checkpoint_budget_victims(items, (size_t) std::max(0, o.prompt_cache) + extra,
                                                                         chain_mib << 20);
                         for (size_t vi = victims.size(); vi > 0; --vi) {   // the last one first: the indices shift
                             const size_t v = victims[vi - 1];
@@ -31974,8 +31994,29 @@ int main(int argc, char** argv) {
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
             // #6533: allow final turns up to 16384 tokens so branching follow-ups still find the message boundary.
+            // A prompt that continues the live session has the boundary right after the reply: with one new message the
+            // cut costs one short window and not a split batched read, so there is no smallest prefix for it.
             const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
-                ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token, 8192, 16384) : -1;
+                ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token, from_live ? 0 : 8192, 16384) : -1;
+            // STRATA_CACHE_LEARNED_CUT=1: a client that rewrites its history does it in the same place each time; one more
+            // checkpoint in front of that place (learned_cut.hpp).  A snapshot only, as above.
+            static const bool learn_cuts = [] {
+                const char* e = ::strata::program::RuntimeConfig::value("STRATA_CACHE_LEARNED_CUT");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            int64_t learned_at = -1;
+            if (learn_cuts && !multi_gpu && o.prompt_cache > 0) {
+                learned_at = learned_cut.next(ids, resume, turn_at, o.turn_token);
+                if (learned_cut.served_at() == resume && resume > 0) {
+                    int64_t without = 0;   // the next best checkpoint this prompt could have used
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() < resume) without = std::max(without, (int64_t) c.ids.size());
+                    std::fprintf(stderr, "strata serve: learned cut: resumed from it at %lld; without it from %lld: %lld fewer "
+                                         "tokens to read (%lld of %lld cuts used)\n", (long long) resume, (long long) without,
+                                 (long long) (resume - without), (long long) learned_cut.stats().served,
+                                 (long long) learned_cut.stats().cuts);
+                }
+            }
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
             int64_t pin_at = -1;
@@ -32000,6 +32041,11 @@ int main(int argc, char** argv) {
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            if (learned_at == root_at || learned_at == message_at || learned_at == pin_at) learned_at = -1;   // taken there anyway
+            if (learned_at >= 0) {
+                cuts.push_back(learned_at);
+                std::sort(cuts.begin(), cuts.end());
+            }
             if (pin_at >= 0) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
@@ -32033,7 +32079,7 @@ int main(int argc, char** argv) {
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
                 if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
-                if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
+                if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at || to == learned_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (::strata::program::RuntimeConfig::value("STRATA_LOGPOS") != nullptr) return -1;
                 if (host_res.empty() || !pending.empty() ||
@@ -32142,8 +32188,18 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                // an extra checkpoint, where no ordinary one is taken, stays beside the cap (conv_cache.hpp: victim_beside)
+                const uint8_t side = to == turn_at || to == root_at || to == pin_at ? strata::program::conv_cache::kSideNone
+                                     : to == message_at ? strata::program::conv_cache::kSideMessage
+                                                        : strata::program::conv_cache::kSideLearned;
+                const bool cut_here = to == turn_at || to == root_at || to == message_at || to == pin_at || to == learned_at;
+                const bool cut_saved = cut_here && checkpoint_at(to, nullptr, false, side);
+                if (cut_saved && to == learned_at) {
+                    learned_cut.saved();
+                    std::fprintf(stderr, "strata serve: learned cut: checkpoint at %lld of %lld tokens, in front of where this "
+                                         "client rewrote its history before\n", (long long) to, (long long) n);
+                }
+                if (cut_here && !cut_saved) {
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
