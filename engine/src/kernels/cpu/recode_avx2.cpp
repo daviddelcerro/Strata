@@ -23,9 +23,7 @@
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define RECODE_INLINE __forceinline
-#define RECODE_LAMBDA   // MSVC has no always-inline lambda before C++23; it inlines these at /O2
 #else
-#define RECODE_LAMBDA __attribute__((always_inline))
 #define RECODE_INLINE inline __attribute__((always_inline))
 #endif
 
@@ -113,26 +111,28 @@ struct Ctx {
     int pf;
 };
 
-// one chunk of 32 weights (codes in the bytes of `q`) for every token
-template <int NT, bool WRAP>
-RECODE_INLINE void chunk(const Ctx& cx, __m256i q, __m256i sc, int c, int i, const block_q8_K* const* y,
-                         const int16_t* const* off, __m256i* acc) {
+// one chunk of 32 weights against one token: `w` is weight + offset (WRAP: the codes)
+template <bool WRAP>
+RECODE_INLINE __m256i chunk(const Ctx& cx, __m256i w, const int16_t* sc, int c, const int8_t* q8, const int16_t* off) {
+    const __m256i yv = _mm256_loadu_si256((const __m256i*) (q8 + 32 * c));
+    const __m256i s = _mm256_load_si256((const __m256i*) sc);
     if constexpr (WRAP) {
-        const __m256i m = _mm256_shuffle_epi8(cx.mag, q), s = _mm256_shuffle_epi8(cx.sign, q);
-        for (int t = 0; t < NT; ++t) {
-            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * c));
-            acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(_mm256_maddubs_epi16(m, _mm256_sign_epi8(yv, s)), sc));
-        }
+        const __m256i m = _mm256_shuffle_epi8(cx.mag, w), sg = _mm256_shuffle_epi8(cx.sign, w);
+        return _mm256_madd_epi16(_mm256_maddubs_epi16(m, _mm256_sign_epi8(yv, sg)), s);
     } else {
-        const __m256i w = _mm256_shuffle_epi8(cx.biased, q);
-        for (int t = 0; t < NT; ++t) {
-            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * c));
-            const __m256i o = _mm256_loadu_si256((const __m256i*) (off[t] + ((size_t) i * 8 + (size_t) c) * 16));
-            acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(w, yv), o), sc));
-        }
+        const __m256i o = _mm256_loadu_si256((const __m256i*) (off + 16 * c));
+        return _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(w, yv), o), s);
     }
 }
 
+template <bool WRAP>
+RECODE_INLINE __m256i weights(const Ctx& cx, __m256i code) {
+    if constexpr (WRAP) return code;
+    else return _mm256_shuffle_epi8(cx.biased, code);
+}
+
+// Named vectors, no lambdas and no arrays of accumulators inside a block: MSVC keeps such arrays in memory, and a sum that
+// goes through memory at every step would cost more than the arithmetic.
 template <bool N4, int NT, bool LEGACY, bool WRAP>
 RECODE_INLINE void row_dot(const Ctx& cx, const uint8_t* row, int nb, const block_q8_K* const* y,
                            const int16_t* const* off, float* res) {
@@ -146,41 +146,52 @@ RECODE_INLINE void row_dot(const Ctx& cx, const uint8_t* row, int nb, const bloc
             _mm_prefetch((const char*) b + cx.pf + 64, _MM_HINT_T0);
             if constexpr (N4) _mm_prefetch((const char*) b + cx.pf + 128, _MM_HINT_T0);
         }
-        __m256i acc[NT];
-        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_si256();
+        const uint8_t* s = b + 2;
+        __m256i w0, w1, w2, w3, w4, w5, w6, w7;
+        const int16_t *s0, *s1, *s2, *s3, *s4, *s5, *s6, *s7;
         if constexpr (N4) {
-            const __m256i m4 = _mm256_set1_epi8(15);
-            const uint8_t* s = b + 2;
+            const __m256i m = _mm256_set1_epi8(15);
             const __m256i* v = (const __m256i*) (b + 6);
-            const auto sc = [](int nib) RECODE_LAMBDA { return _mm256_load_si256((const __m256i*) kScales.s32[nib]); };
-            const auto pair = [&](int g) RECODE_LAMBDA {
-                const __m256i x = _mm256_loadu_si256(v + g);
-                chunk<NT, WRAP>(cx, _mm256_and_si256(x, m4), sc(s[g] & 15), 2 * g, i, y, off, acc);
-                chunk<NT, WRAP>(cx, _mm256_and_si256(_mm256_srli_epi16(x, 4), m4), sc(s[g] >> 4), 2 * g + 1, i, y, off, acc);
-            };
-            pair(0); pair(1); pair(2); pair(3);
+            const __m256i v0 = _mm256_loadu_si256(v), v1 = _mm256_loadu_si256(v + 1), v2 = _mm256_loadu_si256(v + 2), v3 = _mm256_loadu_si256(v + 3);
+            w0 = weights<WRAP>(cx, _mm256_and_si256(v0, m));
+            w1 = weights<WRAP>(cx, _mm256_and_si256(_mm256_srli_epi16(v0, 4), m));
+            w2 = weights<WRAP>(cx, _mm256_and_si256(v1, m));
+            w3 = weights<WRAP>(cx, _mm256_and_si256(_mm256_srli_epi16(v1, 4), m));
+            w4 = weights<WRAP>(cx, _mm256_and_si256(v2, m));
+            w5 = weights<WRAP>(cx, _mm256_and_si256(_mm256_srli_epi16(v2, 4), m));
+            w6 = weights<WRAP>(cx, _mm256_and_si256(v3, m));
+            w7 = weights<WRAP>(cx, _mm256_and_si256(_mm256_srli_epi16(v3, 4), m));
+            s0 = kScales.s32[s[0] & 15]; s1 = kScales.s32[s[0] >> 4];
+            s2 = kScales.s32[s[1] & 15]; s3 = kScales.s32[s[1] >> 4];
+            s4 = kScales.s32[s[2] & 15]; s5 = kScales.s32[s[2] >> 4];
+            s6 = kScales.s32[s[3] & 15]; s7 = kScales.s32[s[3] >> 4];
         } else {
             const __m256i m7 = _mm256_set1_epi8(7), m3 = _mm256_set1_epi8(3), m4 = _mm256_set1_epi8(4);
-            const uint8_t* s = b + 2;
             const __m256i v0 = _mm256_loadu_si256((const __m256i*) (b + 10)), v1 = _mm256_loadu_si256((const __m256i*) (b + 42)),
                           v2 = _mm256_loadu_si256((const __m256i*) (b + 74));
-            const auto one = [&](int c, __m256i q) RECODE_LAMBDA {
-                chunk<NT, WRAP>(cx, q, _mm256_load_si256((const __m256i*) kScales.s16[s[c]]), c, i, y, off, acc);
-            };
-            one(0, _mm256_and_si256(v0, m7));
-            one(1, _mm256_and_si256(_mm256_srli_epi16(v0, 3), m7));
-            one(2, _mm256_and_si256(v1, m7));
-            one(3, _mm256_and_si256(_mm256_srli_epi16(v1, 3), m7));
-            one(4, _mm256_and_si256(v2, m7));
-            one(5, _mm256_and_si256(_mm256_srli_epi16(v2, 3), m7));
-            one(6, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v0, 6), m3), _mm256_and_si256(_mm256_srli_epi16(v1, 4), m4)));
-            one(7, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v2, 6), m3), _mm256_and_si256(_mm256_srli_epi16(v1, 5), m4)));
+            w0 = weights<WRAP>(cx, _mm256_and_si256(v0, m7));
+            w1 = weights<WRAP>(cx, _mm256_and_si256(_mm256_srli_epi16(v0, 3), m7));
+            w2 = weights<WRAP>(cx, _mm256_and_si256(v1, m7));
+            w3 = weights<WRAP>(cx, _mm256_and_si256(_mm256_srli_epi16(v1, 3), m7));
+            w4 = weights<WRAP>(cx, _mm256_and_si256(v2, m7));
+            w5 = weights<WRAP>(cx, _mm256_and_si256(_mm256_srli_epi16(v2, 3), m7));
+            w6 = weights<WRAP>(cx, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v0, 6), m3), _mm256_and_si256(_mm256_srli_epi16(v1, 4), m4)));
+            w7 = weights<WRAP>(cx, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v2, 6), m3), _mm256_and_si256(_mm256_srli_epi16(v1, 5), m4)));
+            s0 = kScales.s16[s[0]]; s1 = kScales.s16[s[1]]; s2 = kScales.s16[s[2]]; s3 = kScales.s16[s[3]];
+            s4 = kScales.s16[s[4]]; s5 = kScales.s16[s[5]]; s6 = kScales.s16[s[6]]; s7 = kScales.s16[s[7]];
         }
         uint16_t h;
         std::memcpy(&h, b, 2);
         const float d = LEGACY ? h2f(h) * cx.k : h2f(h);
-        for (int t = 0; t < NT; ++t)
-            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * y[t][i].d), _mm256_cvtepi32_ps(acc[t]), accf[t]);
+        for (int t = 0; t < NT; ++t) {
+            const int8_t* q = y[t][i].qs;
+            const int16_t* o = off[t] + (size_t) i * 128;
+            const __m256i a = _mm256_add_epi32(_mm256_add_epi32(chunk<WRAP>(cx, w0, s0, 0, q, o), chunk<WRAP>(cx, w1, s1, 1, q, o)),
+                                               _mm256_add_epi32(chunk<WRAP>(cx, w2, s2, 2, q, o), chunk<WRAP>(cx, w3, s3, 3, q, o)));
+            const __m256i c = _mm256_add_epi32(_mm256_add_epi32(chunk<WRAP>(cx, w4, s4, 4, q, o), chunk<WRAP>(cx, w5, s5, 5, q, o)),
+                                               _mm256_add_epi32(chunk<WRAP>(cx, w6, s6, 6, q, o), chunk<WRAP>(cx, w7, s7, 7, q, o)));
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * y[t][i].d), _mm256_cvtepi32_ps(_mm256_add_epi32(a, c)), accf[t]);
+        }
     }
     for (int t = 0; t < NT; ++t) res[t] = LEGACY ? hsum_legacy(accf[t]) : cx.k * hsum_exact(accf[t]);
 }

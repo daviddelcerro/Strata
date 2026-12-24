@@ -668,7 +668,6 @@ struct ExpertDispatch {
     std::shared_ptr<strata::kernels::cpu::RecodeStore> recode;
     std::vector<strata::kernels::cpu::RecodeStore::Copy*> recode_held;
     bool recode_asked = false;
-    int64_t recode_windows = 0;
 #endif
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.

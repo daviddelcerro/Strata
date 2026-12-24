@@ -5931,7 +5931,9 @@ void recode_store_start(ExpertDispatch& d, const strata::kernels::cpu::ExpertLay
     opt.on_worker_start = [] {   // off the host's core, which a new thread inherits on Linux, and off the pool workers' CPUs
         if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
         strata::aux_cpus::pin_current_thread();
+        strata::platform::name_this_thread("strata-recode");
     };
+    opt.log = [](const std::string& line) { std::fprintf(stderr, "strata generate: %s\n", line.c_str()); };
     std::string why;
     std::unique_ptr<strata::kernels::cpu::RecodeStore> s = strata::kernels::cpu::RecodeStore::create(lay.fmt, d.n_expert, std::move(opt), why);
     if (s == nullptr) return off(why);
@@ -5998,8 +6000,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.recode != nullptr) {
         recode_let_go(d);   // (what a failed window left)
         d.recode->begin_layer(d.layers);
-        if (d.layers == 0 && (++d.recode_windows == 2000 || d.recode_windows % 20000 == 0))
-            std::fprintf(stderr, "strata generate: %s\n", d.recode->summary().c_str());
     }
 #endif
     if (!d.usage.empty())

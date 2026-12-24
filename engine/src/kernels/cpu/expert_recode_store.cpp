@@ -124,8 +124,12 @@ void RecodeStore::run() {
         }
         const double t0 = now_ms();
         const bool made = pass();
+        if (opt_.log && seen_windows_ >= next_log_) {
+            next_log_ = seen_windows_ + 20000;
+            opt_.log(summary());
+        }
         const double used = now_ms() - t0;
-        if (!made) rest(100);
+        if (!made) rest(opt_.look_ms);
         else if (now_ms() - last_busy_ms_ < kIdleAfterMs) rest(used * (opt_.duty - 1));
     }
 }
@@ -134,6 +138,7 @@ void RecodeStore::run() {
 // between two requests it stands still.
 void RecodeStore::read_counts() {
     const uint64_t windows = windows_.exchange(0, std::memory_order_relaxed);
+    seen_windows_ += windows;
     if (windows > 0) last_busy_ms_ = now_ms();
     const float keep = (float) std::exp2(-(double) windows / opt_.half_life_windows);
     for (size_t i = 0; i < heat_.size(); ++i) {
@@ -203,13 +208,15 @@ bool RecodeStore::make(int64_t index) {
     c.index = index;
     slot_of_[(size_t) index] = slot;
     bytes_ += pages(need);
+    {
+        std::lock_guard<std::mutex> g(m_);   // (counted first: stats() never says less than a reader can hold)
+        ++st_.made;
+        ++st_.copies;
+        st_.bytes = bytes_;
+        st_.peak_bytes = std::max(st_.peak_bytes, bytes_);
+        st_.make_ms += now_ms() - t0;
+    }
     table_[(size_t) index].store(&c, std::memory_order_seq_cst);   // complete and checked: from now on jobs take it
-    std::lock_guard<std::mutex> g(m_);
-    ++st_.made;
-    ++st_.copies;
-    st_.bytes = bytes_;
-    st_.peak_bytes = std::max(st_.peak_bytes, bytes_);
-    st_.make_ms += now_ms() - t0;
     return true;
 }
 

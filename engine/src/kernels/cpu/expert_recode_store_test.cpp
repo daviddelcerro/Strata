@@ -49,6 +49,58 @@ bool wait_for(F f, int ms = 60000) {
     return true;
 }
 
+// Take, read and let go as fast as possible while the worker turns the copies over: small experts, room for four of 32, a busy set
+// that jumps.  A copy freed or rewritten under a reader is a crash or a wrong byte here, not a rare wrong token later.
+void hammer(double seconds) {
+    constexpr int64_t kL = 2, kE = 16;
+    std::vector<cpu::NativeFmt> f((size_t) kL), r((size_t) kL);
+    std::string msg;
+    check(cpu::native_fmt(21, 21, 256, 256, f[0], msg) && cpu::native_fmt(22, 21, 256, 256, f[1], msg), "small formats");
+    std::vector<std::vector<uint8_t>> src, rec;
+    Rng g{0x5555aaaa12345ull};
+    for (int64_t l = 0; l < kL; ++l) {
+        check(cpu::recode_fmt(f[(size_t) l], r[(size_t) l]), "small recoded format");
+        for (int64_t e = 0; e < kE; ++e) {
+            std::vector<uint8_t> b(f[(size_t) l].bytes), c(r[(size_t) l].bytes);
+            for (auto& v : b) v = (uint8_t) g.next();
+            check(cpu::recode_expert(f[(size_t) l], r[(size_t) l], b.data(), c.data()), "small expert");
+            src.push_back(std::move(b));
+            rec.push_back(std::move(c));
+        }
+    }
+    cpu::RecodeStoreOptions opt;
+    opt.cap_bytes = 4 * (uint64_t) ((r[0].bytes + 65535) & ~(size_t) 65535);
+    opt.half_life_windows = 40;
+    opt.duty = 1;
+    opt.low_priority = false;
+    opt.look_ms = 0.05;
+    opt.available_ram = [](uint64_t& a) { a = uint64_t{64} << 30; return true; };
+    opt.blob = [&](int64_t l, int64_t e) -> const uint8_t* { return src[(size_t) (l * kE + e)].data(); };
+    auto s = cpu::RecodeStore::create(f, kE, opt, msg);
+    if (s == nullptr) { check(false, "no store for the small experts"); return; }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    long long taken = 0;
+    int64_t busy = 0;
+    for (long long n = 0; (n & 1023) != 0 || std::chrono::steady_clock::now() < end; ++n) {
+        if (n % 4096 == 0) busy = (int64_t) (g.next() % (uint64_t) kE);
+        const int64_t l = n & 1, e = (busy + (int64_t) (g.next() % 3)) % kE;
+        s->begin_layer(l);
+        cpu::RecodeStore::Copy* c = s->acquire(l, e);
+        if (c == nullptr) continue;
+        ++taken;
+        const std::vector<uint8_t>& want = rec[(size_t) (l * kE + e)];
+        const size_t step = n % 64 == 0 ? 1 : 1021;   // now and then every byte, else one in a thousand: many short holds, some long ones
+        bool same = true;
+        for (size_t i = 0; i < want.size(); i += step) same = same && c->data[i] == want[i];
+        check(same, "a copy that is held has other bytes");
+        cpu::RecodeStore::release(c);
+    }
+    const auto st = s->stats();
+    std::printf("hammer: %lld copies read, %lld made, %lld replaced\n", taken, (long long) st.made, (long long) st.evicted);
+    check(taken > 0 && st.evicted > 0, "the hammer did not turn copies over");
+    check(st.peak_bytes <= opt.cap_bytes, "the cap was passed under the hammer");
+}
+
 }  // namespace
 
 int main() {
@@ -174,6 +226,24 @@ int main() {
             cpu::RecodeStore::release(c);
             check(wait_for([&] { return s->stats().bytes == 0; }), "the last copy's memory was not given back");
         }
+        // the copy is taken out and its memory freed right between the reader's first look and its pin
+        ram.store(uint64_t{64} << 30);
+        int64_t l1 = 0, e1 = 0;
+        check(wait_for([&] {
+            window(*s, 0);
+            for (l1 = 0; l1 < 3; ++l1)
+                for (e1 = 0; e1 < kExperts; ++e1)
+                    if (cpu::RecodeStore::Copy* q = s->acquire(l1, e1)) { cpu::RecodeStore::release(q); return true; }
+            return false;
+        }), "no copy to take away");
+        bool stood_there = false;
+        cpu::RecodeStore::Copy* late = s->acquire(l1, e1, [&] {
+            stood_there = true;
+            ram.store(0);
+            check(wait_for([&] { return s->stats().bytes == 0; }), "the copies were not given back in between");
+        });
+        check(stood_there, "the reader saw no copy at its first look");
+        check(late == nullptr, "a copy that was taken out before the pin was handed out");
         for (int r = 0; r < std::min(rounds, 200); ++r) window(*s, 0);   // no RAM: everything from the GGUF rows
         check(s->stats().copies == 0, "a copy was made without RAM for it");
         ram.store((uint64_t{4} << 30) + (uint64_t{100} << 20));   // over the margin, under the slack
@@ -196,6 +266,7 @@ int main() {
         check(cpu::RecodeStore::create(fmt, kExperts, none, msg) == nullptr, "a store without a cap");
         check(cpu::RecodeStore::create({fmt[3]}, kExperts, opt, msg) == nullptr, "a store without a layer to recode");
     }
+    hammer(5);
     std::printf("expert_recode_store_test: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
