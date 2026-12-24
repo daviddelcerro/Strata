@@ -186,6 +186,40 @@ int main() {
         check(!rewind_keep(live.data(), 200, prompt.data(), 200, 4096), "resume at the end: parked (strict bound)");
         check(!rewind_keep(live.data(), 0, prompt.data(), 0, 4096), "empty live session: never skips");
     }
+    {   // STRATA_CACHE_MESSAGE_BOUNDARY: the message checkpoint has a slot beside the cap and is passed as pinned (one alive),
+        // so it outlives the turn checkpoint saved after it, and the turns kept are the ones kept without it
+        auto run = [&](bool message, bool as_tail, std::vector<int>& turns, bool& alive) {
+            std::vector<uint64_t> st = {1};   // the root
+            std::vector<int> id = {0};        // turn k: k, the message checkpoint: -1
+            uint64_t clock = 1;
+            auto save = [&](int what) {
+                if (what < 0)
+                    for (size_t i = 0; i < id.size(); ++i)
+                        if (id[i] < 0) { id.erase(id.begin() + (std::ptrdiff_t) i); st.erase(st.begin() + (std::ptrdiff_t) i); break; }
+                id.push_back(what);
+                st.push_back(++clock);
+                size_t slot = 0;
+                for (const int k : id) slot += k < 0 && !as_tail;
+                while (id.size() > 6 + slot) {
+                    bool flag[16] = {};
+                    for (size_t i = 0; i < id.size(); ++i) flag[i] = id[i] < 0;
+                    const size_t v = eviction_victim(st.data(), st.size(), 6, as_tail ? flag : nullptr, as_tail ? nullptr : flag);
+                    id.erase(id.begin() + (std::ptrdiff_t) v);
+                    st.erase(st.begin() + (std::ptrdiff_t) v);
+                }
+            };
+            for (int k = 1; k <= 20; ++k) { if (message) save(-1); save(k); }
+            alive = false;
+            for (const int k : id) { if (k < 0) alive = true; else turns.push_back(k); }
+        };
+        std::vector<int> without, with, tail;
+        bool none = false, own = false, lost = false;
+        run(false, false, without, none);
+        run(true, false, with, own);
+        run(true, true, tail, lost);
+        check(!none && own && with == without, "message checkpoint: outlives its request, the same turns stay");
+        check(!lost, "flagged as the tail it left in its own request (a full chain)");
+    }
     {   // --conversation-cache-park-gain N in park_slot: skip redundant slot re-parks below gain, keep BYIELD partials
         check(!park_gain_skip(68350, 68000, 0), "park_gain 0: never skips");
         check(!park_gain_skip(68350, 68000, -1), "negative park_gain: never skips");
