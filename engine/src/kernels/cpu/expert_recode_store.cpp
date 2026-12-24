@@ -249,8 +249,7 @@ bool RecodeStore::pass() {
     int64_t best = -1, coldest = -1;
     for (size_t i = 0; i < heat_.size(); ++i) {
         if (slot_of_[i] >= 0) {
-            if (!retired_.empty()) return false;   // a job still holds one that was taken out: its memory comes back first
-        if (coldest < 0 || heat_[i] < heat_[(size_t) coldest]) coldest = (int64_t) i;
+            if (coldest < 0 || heat_[i] < heat_[(size_t) coldest]) coldest = (int64_t) i;
         } else if (heat_[i] >= kMinHeat && can_[i / (size_t) n_expert_] != 0 && bad_[i] == 0 && (best < 0 || heat_[i] > heat_[(size_t) best])) {
             best = (int64_t) i;
         }

@@ -5937,7 +5937,7 @@ void recode_store_start(ExpertDispatch& d, const strata::kernels::cpu::ExpertLay
     std::string why;
     std::unique_ptr<strata::kernels::cpu::RecodeStore> s = strata::kernels::cpu::RecodeStore::create(lay.fmt, d.n_expert, std::move(opt), why);
     if (s == nullptr) return off(why);
-    d.recode_held.reserve(64);
+    d.recode_held.reserve((size_t) kMaxWindowEntries);   // the dispatch thread never grows it
     d.recode = std::shared_ptr<strata::kernels::cpu::RecodeStore>(std::move(s));
     std::fprintf(stderr, "strata generate: recoded CPU experts: on, at most %s MiB, 4 GiB of RAM are kept free\n", v);
 }
@@ -5979,6 +5979,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.nact_multi.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (strata::kernels::kWindowMaxT * k));
+    // A window that fails midway may be followed by another one (a stop during a prompt).  No expert may keep the job slot this
+    // window gave it - the next window would add its tokens to a job that is never started - nor a hold on its recoded copy.
+    struct FailedWindow {
+        ExpertDispatch& d;
+        ~FailedWindow() {
+            if (!d.failed) return;
+            std::fill(d.job_of.begin(), d.job_of.end(), (int16_t) -1);
+#if defined(STRATA_CPU_RECODE_BUILT)
+            recode_let_go(d);
+#endif
+        }
+    } failed_window{d};
     static const bool ptrace = std::getenv("STRATA_POOL_TRACE") != nullptr;
     auto pt = [&](const char* what, long long a = -1) {
         if (ptrace) { std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) d.layers, what, a); std::fflush(stderr); }
@@ -5998,7 +6010,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 #if defined(STRATA_CPU_RECODE_BUILT)
     if (!d.recode_asked) recode_store_start(d, lay);
     if (d.recode != nullptr) {
-        recode_let_go(d);   // (what a failed window left)
         d.recode->begin_layer(d.layers);
     }
 #endif
