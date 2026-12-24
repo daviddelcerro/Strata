@@ -38,6 +38,17 @@ double estimate_initial_share(double link_gbs, int cpu_workers, bool discrete, b
     return std::min(ceiling, std::max(floor_v, share));
 }
 
+// STRATA_PCIE_DMA_RULE=1 (CpuMoeMissPool::follow_window)
+constexpr int kFollowFirstWin   = 12;     // windows of the first reading, and of one that checks the reading before it
+constexpr int kFollowWin        = 48;     // windows of the others
+constexpr int kFollowJobs       = 240;    // CPU experts a reading needs
+constexpr int kProbeWin         = 4;      // a probe reads after this many windows ...
+constexpr int kProbeJobs        = 120;    // ... with this many CPU experts,
+constexpr int kProbeMaxWin      = 24;     // and gives up here
+constexpr int kProbeGapFirst    = 480;    // windows of PCIe alone before the first probe; doubled by each probe that confirms it,
+constexpr int kProbeGapMax      = 3840;   // up to this
+constexpr double kFollowMinMove = 0.075;  // after the first reading the share moves by two 0.05 steps or more
+
 }  // namespace
 
 int default_auto_cpu_miss_workers(int detected_workers, int max_auto_workers) noexcept {
@@ -216,31 +227,126 @@ void CpuMoeMissPool::configure(const CpuMoeActivationPlan& plan, double link_gbs
     acc_rows_         = 0;
     acc_win_          = 0;
     updates_          = 0;
+    follow_           = calib_on_ && thr.dma_rule && thr.n_layers > 0 && discrete_gpu && !defaults_026 &&
+                        link_gbs >= strata::kPcieFastLinkMinGbps;
+    dma_only_         = false;
+    probing_          = false;
+    dma_votes_        = 0;
+    move_             = 0;
+    probe_gap_        = kProbeGapFirst;
+    mark_pcie_        = 0;
+    acc_pcie_         = 0;
+    hybrid_           = cur_pcie_frac_;
+    last_tc_          = 0.0;
+    last_gbs_         = 0.0;
 }
 
 int CpuMoeMissPool::current_pcie_num() const noexcept {
     return std::max(0, std::min(256, (int) (cur_pcie_frac_ * 256.0 + 0.5)));
 }
 
-void CpuMoeMissPool::mark(double ms_run, int64_t jobs) noexcept {
+void CpuMoeMissPool::mark(double ms_run, int64_t jobs, int64_t pcie_jobs) noexcept {
     mark_ms_ = ms_run;
     mark_jobs_ = jobs;
+    mark_pcie_ = pcie_jobs;
 }
 
 void CpuMoeMissPool::force_share(double pcie_frac) noexcept {
     calib_on_ = false;
+    follow_ = false;
     cur_pcie_frac_ = clamp01(pcie_frac);
+}
+
+void CpuMoeMissPool::clear_reading() noexcept {
+    acc_ms_ = 0.0;
+    acc_jobs_ = 0;
+    acc_pcie_ = 0;
+    acc_rows_ = 0;
+    acc_win_ = 0;
+}
+
+double CpuMoeMissPool::follow_window(double d_ms, int64_t d_jobs, int64_t d_pcie, double cur_frac, int rows,
+                                     double* out_tc_us, double* out_cpu_gbs, bool* out_dma_won) noexcept {
+    ++acc_win_;
+    const auto go = [&](double frac) {
+        clear_reading();
+        if (out_tc_us != nullptr) *out_tc_us = last_tc_;
+        if (out_cpu_gbs != nullptr) *out_cpu_gbs = last_gbs_;
+        if (out_dma_won != nullptr) *out_dma_won = dma_only_;
+        cur_pcie_frac_ = frac;
+        return std::fabs(frac - cur_frac) < 0.025 ? -1.0 : frac;
+    };
+    if (dma_only_) {   // the pool has no work to time: every probe_gap_ windows, a few at the hybrid share
+        if (acc_win_ < probe_gap_) return -1.0;
+        dma_only_ = false;
+        probing_ = true;
+        return go(hybrid_);
+    }
+    if (d_ms >= 0.0) acc_ms_ += d_ms;
+    if (d_jobs > 0) acc_jobs_ += d_jobs;
+    if (d_pcie > 0) acc_pcie_ += d_pcie;
+    acc_rows_ += std::max(1, rows);
+    const bool check = updates_ == 0 || dma_votes_ > 0 || move_ != 0;
+    if (acc_win_ < (probing_ ? kProbeWin : check ? kFollowFirstWin : kFollowWin)) return -1.0;
+    if (acc_jobs_ < (probing_ ? kProbeJobs : kFollowJobs)) {
+        if (probing_ && acc_win_ >= kProbeMaxWin) {   // hardly any misses: nothing to learn, and nothing to lose
+            probing_ = false;
+            dma_only_ = true;
+            return go(1.0);
+        }
+        if (acc_win_ >= 2000) clear_reading();   // too thin and too old to be one reading
+        return -1.0;
+    }
+
+    const double tc_us = acc_ms_ * 1000.0 / (double) acc_jobs_;
+    if (!(tc_us > 1.0)) { clear_reading(); return -1.0; }
+    const double cpu_gbs = blob_bytes_ / (tc_us * 1e-6) / 1e9;
+    const double misses = (double) (acc_jobs_ + acc_pcie_) / ((double) acc_win_ * thr_.n_layers);
+    const bool narrow = (double) acc_rows_ <= (double) thr_.batch_dma_max_rows * acc_win_;
+    const bool first = updates_ == 0;
+    ++updates_;
+    last_tc_ = tc_us;
+    last_gbs_ = cpu_gbs;
+    hybrid_ = std::min(thr_.share_ceiling, std::max(thr_.share_floor,
+                  strata::pcie_share_for(link_gbs_, cpu_gbs, thr_.share_ceiling, k_rule_on_)));
+
+    if (narrow && !force_cpu_on_ &&
+        strata::pcie_dma_only_wins(link_gbs_, cpu_gbs, hybrid_, blob_bytes_, k_rule_on_, misses, staging_cap_)) {
+        if (probing_ || ++dma_votes_ >= 2) {
+            probe_gap_ = probing_ ? std::min(kProbeGapMax, probe_gap_ * 2) : kProbeGapFirst;
+            probing_ = false;
+            dma_only_ = true;
+            dma_votes_ = 0;
+            move_ = 0;
+            return go(1.0);
+        }
+    } else {
+        dma_votes_ = probing_ ? 1 : 0;   // the pool looks fast again: stay, but one reading against it goes back
+        probing_ = false;
+    }
+
+    // The hybrid share: at once from the first reading, later only when two readings in a row want it on the same side.
+    const double d = hybrid_ - cur_frac;
+    const int side = std::fabs(d) < kFollowMinMove ? 0 : d > 0.0 ? 1 : -1;
+    if (first || (side != 0 && side == move_)) {
+        move_ = 0;
+        return go(hybrid_);
+    }
+    move_ = side;
+    return go(cur_frac);
 }
 
 double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
                                  double* out_tc_us, double* out_cpu_gbs,
-                                 bool* out_dma_won, int active_batch_rows) noexcept {
+                                 bool* out_dma_won, int active_batch_rows, int64_t pcie_jobs) noexcept {
     if (out_dma_won != nullptr) *out_dma_won = false;
     if (!calib_on_) return -1.0;
 
     const double d_ms = ms_run - mark_ms_;
     const int64_t d_jobs = jobs - mark_jobs_;
-    mark(ms_run, jobs);
+    const int64_t d_pcie = pcie_jobs - mark_pcie_;
+    mark(ms_run, jobs, pcie_jobs);
+    if (follow_) return follow_window(d_ms, d_jobs, d_pcie, cur_frac, active_batch_rows, out_tc_us, out_cpu_gbs, out_dma_won);
     if (d_ms >= 0.0) acc_ms_ += d_ms;
     if (d_jobs > 0) acc_jobs_ += d_jobs;
     acc_rows_ += std::max(1, active_batch_rows);
