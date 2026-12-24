@@ -15,6 +15,7 @@
 namespace {
 using Ids = std::vector<int64_t>;
 using strata::program::LearnedCut;
+namespace conv_cache = strata::program::conv_cache;
 constexpr int64_t kTurn = 1, kEnd = 2, kMark = 20, kStub = 30;
 constexpr size_t kCap = 6;
 int g_fail = 0;
@@ -54,18 +55,26 @@ struct Chat {
 };
 
 struct Engine {
-    struct C { int64_t len; uint64_t used; };
+    struct C { int64_t len; uint64_t used; uint8_t side; };
     std::vector<C> chain;
     Ids live;
     uint64_t clock = 0;
-    void save(int64_t len) {
-        for (C& c : chain) if (c.len == len) { c.used = ++clock; return; }
-        chain.push_back({len, ++clock});
+    void save(int64_t len, uint8_t side = conv_cache::kSideNone) {
+        for (C& c : chain) if (c.len == len) { c.used = ++clock; if (side == conv_cache::kSideNone) c.side = side; return; }
+        chain.push_back({len, ++clock, side});
         std::sort(chain.begin(), chain.end(), [](const C& a, const C& b) { return a.len < b.len; });
-        if (chain.size() <= kCap) return;
-        std::vector<uint64_t> st;
-        for (const C& c : chain) st.push_back(c.used);
-        chain.erase(chain.begin() + (std::ptrdiff_t) strata::program::conv_cache::eviction_victim(st.data(), st.size(), (int64_t) kCap));
+        for (;;) {
+            std::vector<uint8_t> sides;
+            std::vector<uint64_t> used;
+            for (const C& c : chain) { sides.push_back(c.side); used.push_back(c.used); }
+            const size_t v = conv_cache::victim_beside(sides.data(), used.data(), chain.size(), (int64_t) kCap, [&](const std::vector<size_t>& at) {
+                std::vector<uint64_t> st;
+                for (const size_t k : at) st.push_back(used[k]);
+                return conv_cache::eviction_victim(st.data(), st.size(), (int64_t) kCap);
+            });
+            if (v == chain.size()) return;
+            chain.erase(chain.begin() + (std::ptrdiff_t) v);
+        }
     }
     /// Reads one prompt; returns the tokens read that the prompt before already had there.
     int64_t request(const Ids& p, const Ids& reply, LearnedCut* learned, bool& bad) {
@@ -82,7 +91,7 @@ struct Engine {
         const int64_t cut = learned != nullptr ? learned->next(p, resume, turn, kTurn) : -1;
         if (cut >= 0 && (cut <= resume || cut >= turn)) bad = true;
         if (root > 0) save(root);
-        if (cut >= 0) save(cut);
+        if (cut >= 0) { save(cut, conv_cache::kSideLearned); learned->saved(); }
         if (turn > 0) save(turn);
         live = p; add(live, reply);
         return shared - resume;
@@ -136,6 +145,9 @@ int main() {
         {"a rewrite at another depth every time", [](Chat& c, int, int) { c.more(); c.change(pick(1, 12)); }, 1, true, 1, 0.03, 0.08},
         {"a depth that grows by one", [](Chat& c, int q, int) { c.more(); c.change(1 + q / 2); }, 1, true, 1, 0.03, 0.08},
         {"depths 1 and 7 in turn", [](Chat& c, int q, int) { c.more(); c.change(q & 1 ? 7 : 1); }, 1, true, 1, 0.03, 0.08},
+        {"the block half the time, and a user who goes back", [](Chat& c, int, int) {
+             if (pick(0, 3) == 0) for (int64_t k = pick(1, 6); k-- > 0 && !c.turns.empty();) c.turns.pop_back();
+             c.more(); c.tail.clear(); if (pick(0, 1)) c.block(); }, 1, true, 0.9, 0, 0.5},
         {"two clients that take the session from each other", [](Chat& c, int, int k) { c.more(); if (k) c.stub(6); else c.block(); }, 2, false, 1, 0.03, 0.12},
         {"twelve clients, more than it remembers", [](Chat& c, int, int) { c.more(); c.block(); }, 12, true, 1, 0.03, 0.08},
     };
@@ -159,6 +171,29 @@ int main() {
             if (q == 19) at20 = l.stats().cuts;
         }
         check(at20 > 0 && l.stats().cuts - at20 <= LearnedCut::kTtl, "no cut any more kTtl prompts after the last rewrite");
+    }
+    {   // a prompt cancelled before the read got to its cut: no checkpoint, so nothing to hold against the next cut
+        auto run = [&](bool cancel) {
+            LearnedCut l;
+            Chat c;
+            rng.seed(9);
+            next_id = 1000;
+            c.system = fresh(3000);
+            int64_t last = 0, cuts = 0;            // `last`: the cut the prompt before saved
+            for (int q = 0; q < 12; ++q) {
+                c.more();
+                c.block();
+                const Ids p = c.prompt();
+                int64_t turn = (int64_t) p.size() - 1;
+                while (p[(size_t) turn] != kTurn) --turn;
+                const int64_t cut = l.next(p, last, turn, kTurn);
+                const bool stopped = cancel && q == 6;
+                if (cut >= 0 && !stopped) { l.saved(); ++cuts; last = cut; }
+            }
+            check(l.stats().wasted == 0 && l.stats().cuts == cuts, "every cut reported as saved is judged, the others are not");
+            return cuts;
+        };
+        check(run(false) == run(true) + 1, "a cancelled prompt costs its own cut and no other");
     }
     {   // odd input
         LearnedCut l;

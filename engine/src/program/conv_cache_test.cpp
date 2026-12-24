@@ -15,6 +15,7 @@
 //   5. the policy is pure: the same stamps, the same victim.
 #include "strata/program/conv_cache.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -25,6 +26,10 @@ using strata::program::conv_cache::park_gain_skip;
 using strata::program::conv_cache::restore_fits;
 using strata::program::conv_cache::rewind_keep;
 using strata::program::conv_cache::spread_victim;
+using strata::program::conv_cache::victim_beside;
+using strata::program::conv_cache::kSideLearned;
+using strata::program::conv_cache::kSideMessage;
+using strata::program::conv_cache::kSideNone;
 
 namespace {
 int g_fail = 0;
@@ -186,39 +191,92 @@ int main() {
         check(!rewind_keep(live.data(), 200, prompt.data(), 200, 4096), "resume at the end: parked (strict bound)");
         check(!rewind_keep(live.data(), 0, prompt.data(), 0, 4096), "empty live session: never skips");
     }
-    {   // STRATA_CACHE_MESSAGE_BOUNDARY: the message checkpoint has a slot beside the cap and is passed as pinned (one alive),
-        // so it outlives the turn checkpoint saved after it, and the turns kept are the ones kept without it
-        auto run = [&](bool message, bool as_tail, std::vector<int>& turns, bool& alive) {
-            std::vector<uint64_t> st = {1};   // the root
-            std::vector<int> id = {0};        // turn k: k, the message checkpoint: -1
-            uint64_t clock = 1;
-            auto save = [&](int what) {
-                if (what < 0)
-                    for (size_t i = 0; i < id.size(); ++i)
-                        if (id[i] < 0) { id.erase(id.begin() + (std::ptrdiff_t) i); st.erase(st.begin() + (std::ptrdiff_t) i); break; }
-                id.push_back(what);
-                st.push_back(++clock);
-                size_t slot = 0;
-                for (const int k : id) slot += k < 0 && !as_tail;
-                while (id.size() > 6 + slot) {
-                    bool flag[16] = {};
-                    for (size_t i = 0; i < id.size(); ++i) flag[i] = id[i] < 0;
-                    const size_t v = eviction_victim(st.data(), st.size(), 6, as_tail ? flag : nullptr, as_tail ? nullptr : flag);
-                    id.erase(id.begin() + (std::ptrdiff_t) v);
-                    st.erase(st.begin() + (std::ptrdiff_t) v);
+    {   // the extra checkpoints (a message one, learned ones) beside the ordinary chain: random saves, prunes and mounts,
+        // with a pin and a tail now and then, on two chains - one with the extras, one without
+        struct Item { int64_t len; uint64_t used; uint8_t side; bool tail, pinned; };
+        using Chain = std::vector<Item>;
+        uint64_t seed = 88172645463325252ull;
+        auto rnd = [&](uint64_t m) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed % m; };
+        bool same = true, message_stays = true, learned_stays = true, bounded = true, pin_stays = true;
+        for (const bool spread : {false, true})
+            for (int round = 0; round < 400; ++round) {
+                const int64_t cap = 2 + (int64_t) rnd(6);
+                Chain with, without;
+                int64_t len = 0;
+                uint64_t clock = 0;
+                auto trim = [&](Chain& c) {
+                    while ((int64_t) c.size() > cap) {
+                        std::vector<uint8_t> side;
+                        std::vector<uint64_t> used;
+                        for (const Item& k : c) { side.push_back(k.pinned ? (uint8_t) kSideNone : k.side); used.push_back(k.used); }
+                        const size_t v = victim_beside(side.data(), used.data(), c.size(), cap, [&](const std::vector<size_t>& at) {
+                            std::vector<uint64_t> st;
+                            std::vector<int64_t> ln;
+                            bool tail[32] = {}, pin[32] = {}, any = false;
+                            for (size_t i = 0; i < at.size(); ++i) {
+                                const Item& k = c[at[i]];
+                                st.push_back(k.used); ln.push_back(k.len);
+                                tail[i] = k.tail; pin[i] = k.pinned; any = any || k.pinned;
+                            }
+                            return spread ? spread_victim(ln.data(), st.data(), st.size(), cap, tail, any ? pin : nullptr)
+                                          : eviction_victim(st.data(), st.size(), cap, tail, any ? pin : nullptr);
+                        });
+                        if (v == c.size()) break;
+                        pin_stays = pin_stays && !c[v].pinned;
+                        c.erase(c.begin() + (std::ptrdiff_t) v);
+                    }
+                };
+                for (int step = 0; step < 60; ++step) {
+                    const uint64_t what = rnd(10);
+                    ++clock;
+                    if (what == 0 && len > 0) {          // a rewrite: everything past a point goes, in both
+                        const int64_t keep = (int64_t) rnd((uint64_t) len + 1);
+                        for (Chain* c : {&with, &without})
+                            c->erase(std::remove_if(c->begin(), c->end(), [&](const Item& k) { return k.len > keep; }), c->end());
+                        len = keep;
+                    } else if (what == 1 && !without.empty()) {   // a mount through an ordinary one
+                        const int64_t at = without[rnd(without.size())].len;
+                        for (Chain* c : {&with, &without}) for (Item& k : *c) if (k.len == at) k.used = clock;
+                    } else if (what <= 3) {
+                        const uint8_t side = what == 2 ? kSideMessage : kSideLearned;
+                        len += 1 + (int64_t) rnd(50);
+                        if (side == kSideMessage)
+                            with.erase(std::remove_if(with.begin(), with.end(), [](const Item& k) { return k.side == kSideMessage; }), with.end());
+                        with.push_back({len, clock, side, false, false});
+                        trim(with);
+                        const auto there = [&] { for (const Item& k : with) if (k.len == len) return true; return false; };
+                        (side == kSideMessage ? message_stays : learned_stays) &= there();
+                    } else {
+                        const bool tail = what == 4, pinned = what == 5 && rnd(4) == 0 && cap >= 3;
+                        len += 1 + (int64_t) rnd(50);
+                        for (Chain* c : {&with, &without}) {
+                            if (tail) for (Item& k : *c) k.tail = false;
+                            if (pinned) for (Item& k : *c) k.pinned = false;
+                            bool message = false;
+                            for (const Item& k : *c) message = message || k.side == kSideMessage;
+                            c->push_back({len, clock, kSideNone, tail, pinned});
+                            trim(*c);
+                            bool still = false;
+                            for (const Item& k : *c) still = still || k.side == kSideMessage;
+                            message_stays = message_stays && message == still;
+                        }
+                    }
+                    std::vector<int64_t> a, b;
+                    for (const Item& k : with) if (k.side == kSideNone) a.push_back(k.len);
+                    for (const Item& k : without) b.push_back(k.len);
+                    same = same && a == b;
+                    bounded = bounded && (int64_t) with.size() <= cap + 2;
                 }
-            };
-            for (int k = 1; k <= 20; ++k) { if (message) save(-1); save(k); }
-            alive = false;
-            for (const int k : id) { if (k < 0) alive = true; else turns.push_back(k); }
-        };
-        std::vector<int> without, with, tail;
-        bool none = false, own = false, lost = false;
-        run(false, false, without, none);
-        run(true, false, with, own);
-        run(true, true, tail, lost);
-        check(!none && own && with == without, "message checkpoint: outlives its request, the same turns stay");
-        check(!lost, "flagged as the tail it left in its own request (a full chain)");
+            }
+        check(same, "extra checkpoints: the ordinary chain is the one kept without them");
+        check(message_stays && learned_stays, "extra checkpoints: each outlives its request, the message one stays");
+        check(bounded, "extra checkpoints: at most two past the cap");
+        check(pin_stays, "extra checkpoints: a pinned one never leaves");
+    }
+    {   // what went wrong before: the message checkpoint flagged as the tail left in its own request, with a full chain
+        const uint64_t st[7] = {1, 3, 4, 5, 6, 7, 8};
+        const bool tail[7] = {false, false, false, false, false, true, false};
+        check(eviction_victim(st, 7, 6, tail) == 5, "a tail flag costs the message checkpoint its place at once");
     }
     {   // --conversation-cache-park-gain N in park_slot: skip redundant slot re-parks below gain, keep BYIELD partials
         check(!park_gain_skip(68350, 68000, 0), "park_gain 0: never skips");

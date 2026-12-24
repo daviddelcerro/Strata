@@ -12,7 +12,8 @@
 //   * two rewrites at about the same depth (kSpread) are needed before the first cut;
 //   * a cut that did not serve doubles that number (up to kNeedMax), one that did resets it;
 //   * after kTtl prompts without a rewrite it stops until the pattern is seen again;
-//   * another conversation is never taken for a rewrite: kSameTurns turn starts must be shared.
+//   * another conversation is never taken for a rewrite: kSameTurns turn starts must be shared;
+//   * only a cut the engine reports as saved is judged: a cancelled prompt teaches nothing about it.
 // Pure and deterministic (tokens in, a position out): learned_cut_test.cpp replays client patterns through it.
 #pragma once
 
@@ -36,27 +37,40 @@ public:
     struct Stats { int64_t rewrites = 0, cuts = 0, served = 0, wasted = 0; };
 
     /// One prompt, before it is read.  `resume`: where the engine continues it from; `turn_at`: the last turn start, at
-    /// which a checkpoint is taken anyway.  Returns the position to cut at (resume < cut < turn_at), or -1.
+    /// which a checkpoint is taken anyway.  Returns the position to cut at (resume < cut < turn_at), or -1; the caller
+    /// calls saved() once the checkpoint there exists.
     int64_t next(const std::vector<int64_t>& ids, int64_t resume, int64_t turn_at, int64_t turn_token) {
         const int64_t n = (int64_t) ids.size();
         if (turn_token < 0 || turn_at <= 0 || turn_at >= n || resume < 0) return -1;
+        served_at_ = pending_ = -1;
         size_t shared = 0;
         Conv& c = find(ids, turn_token, shared);
         c.used = ++clock_;
         if (!c.ids.empty()) learn(c, (int64_t) shared, resume, turn_token);
-        c.cut = propose(c, ids, resume, turn_at, turn_token);
-        stats_.cuts += c.cut >= 0;
+        pending_ = propose(c, ids, resume, turn_at, turn_token);
+        last_ = (size_t) (&c - convs_.data());
         c.ids.resize(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) c.ids[i] = (int32_t) ids[i];
         c.turn_at = turn_at;
-        return c.cut;
+        return pending_;
     }
+    /// The checkpoint at the position the last next() returned was saved.
+    void saved() {
+        if (pending_ < 0) return;
+        convs_[last_].cut = pending_;
+        convs_[last_].fresh = true;
+        pending_ = -1;
+        ++stats_.cuts;
+    }
+    /// Where the prompt of the last next() resumed, when that was a learned cut; else -1.
+    int64_t served_at() const { return served_at_; }
     const Stats& stats() const { return stats_; }
 
 private:
     struct Conv {
         std::vector<int32_t> ids;          // the previous prompt
-        int64_t turn_at = -1, cut = -1;    // its last turn start; the cut proposed for it
+        int64_t turn_at = -1, cut = -1;    // its last turn start; the newest cut saved
+        bool fresh = false;                // that cut was saved while the previous prompt was read
         uint64_t used = 0;
         int64_t depth = -1;                // turn starts after the difference
         int seen = 0, need = kNeed, idle = 0;
@@ -81,15 +95,23 @@ private:
 
     void learn(Conv& c, int64_t shared, int64_t resume, int64_t turn_token) {
         if (shared >= c.turn_at) {         // the old prompt is whole (up to its reply header): no rewrite
+            c.fresh = false;
             if (++c.idle >= kTtl) c.seen = 0;
             return;
         }
         ++stats_.rewrites;
         c.idle = 0;
-        if (c.cut >= 0) {                  // the last prompt's cut: did this one resume there?
-            if (resume == c.cut) { ++stats_.served; c.need = kNeed; }
-            else { ++stats_.wasted; c.need = std::min(c.need * 2, kNeedMax); c.seen = 0; }
+        if (c.cut >= 0 && resume == c.cut) {
+            ++stats_.served;
+            served_at_ = resume;
+            c.need = kNeed;
+        } else if (c.cut >= 0 && c.fresh) {   // saved for this prompt, and of no use to it
+            ++stats_.wasted;
+            c.need = std::min(c.need * 2, kNeedMax);
+            c.seen = 0;
         }
+        c.fresh = false;
+        if (resume < c.cut) c.cut = -1;    // (its cells are written over)
         int64_t depth = 0;
         for (int64_t i = shared + 1; i < (int64_t) c.ids.size(); ++i) depth += c.ids[(size_t) i] == (int32_t) turn_token;
         const int64_t d = depth - c.depth;
@@ -139,6 +161,8 @@ private:
 
     std::vector<Conv> convs_;
     uint64_t clock_ = 0;
+    size_t last_ = 0;
+    int64_t pending_ = -1, served_at_ = -1;
     Stats stats_;
 };
 

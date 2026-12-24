@@ -69,6 +69,9 @@ struct ConversationCheckpoint {
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.
     bool pinned = false;
+    // An opt-in extra checkpoint and its kind (conv_cache.hpp: Side; 0: an ordinary one).  Retention counts these beside
+    // --prompt-cache.  A run-time mark like `pinned`; it stays with the checkpoint while its conversation is parked.
+    uint8_t side = 0;
     // --prefill-pipe on a layer split: the plan a prompt segment [from, to) is read in - its chunk (0: none), the loan
     // its buffers were laid out for (which experts the prompt reads in place and which it streams: that sets bits
     // too), the pipe value it was planned with, whether it is one chunk and whether the plan changed the buffers'
@@ -169,6 +172,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
             part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
+            part.side = c.side;
             out.parts[k].push_back(std::move(part));
         }
     }
