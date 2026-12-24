@@ -241,6 +241,11 @@ public:
     /// STRATA_SPEC_COST: a round time far above what is known for that width (the first use of a width captures its graph; a stalled
     /// round) counts as a tenth of a sample, so one capture cannot price a width out of use.  Off: the cost EMA as it always was.
     void set_robust(bool on) { robust_ = on; }
+    /// STRATA_SPEC_FIRST_USE=1: the live costs without the first use of a size.  That round captures the size's graph and can take several times
+    /// its usual time; counted as a sample it prices the longest lookup window above the short ones, and with one retry in 300 rounds that
+    /// moves the price by a tenth the window stays unused for thousands of rounds.  On: that round sets no price, the next ones are a running
+    /// mean, and a retry of a stale size counts half.  Does nothing to fixed costs.
+    void set_first_use(bool on) { first_use_ = on; }
 
     /// Fixed costs for `bucket` (round ms of the windows of 1..n rows): they replace whatever was measured, and from now on no round time
     /// changes any cost, no size is probed for its cost and no size goes stale (see the file comment).  Call once per bucket that has a table;
@@ -360,6 +365,8 @@ private:
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
+    bool first_use_ = false;
+    std::array<bool, kMaxT + 1> used_{};   // first_use_: the sizes that have run once
     bool fixed_ = false;                                   // set_fixed_costs: no round time changes a cost
     bool learning_ = false;                                // set_learning: round times also go to learner_
     double busy_age_ = -1.0;                               // set_busy_age
@@ -385,6 +392,7 @@ private:
     mutable std::array<int, kMaxT + 1> forced_{};          // ... by size
     CostLearner learner_;
     double clamp_sample(int t, double ms) const;
+    bool add_cost(int t, double ms);   // one timed round into the live costs; false: not a sample (first_use_)
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> last_{};   // the round at which each size was last measured

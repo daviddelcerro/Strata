@@ -92873,6 +92873,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPEC_FIRST_USE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/draft_policy.cpp",
+     "line": 456,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1336"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPEC_FIXED",
    "backends": [
     "cuda-hip"

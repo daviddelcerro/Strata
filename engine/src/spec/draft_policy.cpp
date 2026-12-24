@@ -453,6 +453,8 @@ void mark_learned_real(CostFile& cf) {
 
 DraftPolicy::DraftPolicy(int max_t, double margin)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin) {
+    static const bool first_use = [] { const char* e = std::getenv("STRATA_SPEC_FIRST_USE"); return e != nullptr && e[0] == '1'; }();
+    first_use_ = first_use;
     const FixedEnv& f = fixed_env();
     if (f.on)
         for (int k = 0; k < kCtxBuckets; ++k) set_fixed_costs(f.n > 0 ? f.ms : nullptr, f.n, k);
@@ -518,7 +520,6 @@ double DraftPolicy::cost_ms(int t) const {
 }
 
 double DraftPolicy::clamp_sample(int t, double ms) const {
-    if (!robust_) return ms;
     const double known = cost_ms(t);           // the measured value, or the scaled guess from the other widths
     if (cost_n_[bk_][t] == 0) {
         // the first use of a width captures its graph: that round says nothing about its cost, the guess from the other widths stands in
@@ -527,6 +528,21 @@ double DraftPolicy::clamp_sample(int t, double ms) const {
         return ms;
     }
     return std::min(ms, 2.0 * known);
+}
+
+bool DraftPolicy::add_cost(int t, double ms) {
+    if (first_use_ && !used_[(size_t) t]) {
+        used_[(size_t) t] = true;   // it captures the size's graph: no price at all, so choose() still tries the size
+        if (cost_n_[bk_][t] == 0) return false;
+    }
+    if (robust_ || (first_use_ && cost_n_[bk_][t] > 0)) ms = clamp_sample(t, ms);
+    const double n = cost_n_[bk_][t];
+    double alpha = robust_ || first_use_ ? std::max(kCostAlpha, 1.0 / (n + 1.0)) : kCostAlpha;   // a running mean for the first samples
+    if (first_use_ && stale(t)) alpha = std::max(alpha, 0.5);   // an old price: one retry in kStaleRounds rounds must be able to correct it
+    cost_[bk_][t] = n > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * ms : ms;
+    cost_n_[bk_][t] += 1.0;
+    last_[bk_][t] = rounds_;
+    return true;
 }
 
 void DraftPolicy::seed_costs(const double* ms, int n, double weight, int bucket) {
@@ -663,11 +679,7 @@ void DraftPolicy::observe_forced(int t, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     if (learning_ && round_ms > 0) learner_.add(bk_, t, round_ms, busy_age_);
     if (round_ms > 0 && !fixed_) {
-        round_ms = clamp_sample(t, round_ms);
-        const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
-        cost_n_[bk_][t] += 1.0;
-        last_[bk_][t] = rounds_;
+        add_cost(t, round_ms);
     }
     rounds_ += 1.0;
 }
@@ -689,11 +701,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     if (learning_ && round_ms > 0) learner_.add(bk_, t, round_ms, busy_age_);
     if (calib_on_ && round_ms > 0) calib_add(bk_, t, round_ms, busy_age_);
     if (round_ms > 0 && !fixed_) {
-        round_ms = clamp_sample(t, round_ms);
-        const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
-        cost_n_[bk_][t] += 1.0;
-        last_[bk_][t] = rounds_;
+        add_cost(t, round_ms);
     }
     rounds_ += 1.0;
     if (lookup) {
@@ -956,12 +964,7 @@ void DraftPolicy::apply_costs(int64_t committed) {
         if (calib_on_) calib_add(h.bucket, h.t, h.ms, h.age);
         if (fixed_) continue;
         bk_ = h.bucket;   // observe()'s update, in the bucket the round ran in
-        const double ms = clamp_sample(h.t, h.ms);
-        const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][h.t] + 1.0)) : kCostAlpha;
-        cost_[bk_][h.t] = cost_n_[bk_][h.t] > 0 ? (1.0 - alpha) * cost_[bk_][h.t] + alpha * ms : ms;
-        cost_n_[bk_][h.t] += 1.0;
-        delayed_n_[bk_][h.t] += 1.0;   // a round already counted by observe_committed
-        last_[bk_][h.t] = rounds_;
+        if (add_cost(h.t, h.ms)) delayed_n_[bk_][h.t] += 1.0;   // a round already counted by observe_committed
     }
     bk_ = bucket_now;
     held_.erase(held_.begin(), held_.begin() + (std::ptrdiff_t) n);
@@ -1055,11 +1058,7 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
     if (learning_ && round_ms > 0) learner_.add(bk_, t, round_ms, busy_age_);
     if (round_ms > 0 && !fixed_) {
-        round_ms = clamp_sample(t, round_ms);
-        const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
-        cost_n_[bk_][t] += 1.0;
-        last_[bk_][t] = rounds_;
+        add_cost(t, round_ms);
     }
     rounds_ += 1.0;
     // the MTP part is an ordinary MTP window as far as its own drafts go

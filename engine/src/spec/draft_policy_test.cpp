@@ -997,6 +997,41 @@ int main() {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
+    {   // STRATA_SPEC_FIRST_USE: the slow first round of a size does not price it out.  Small sizes known, sizes 1-5 and 12, a real cost of
+        // 5.8 + 3.62 T ms, the first 12-row window 150 ms slower; the long proposal is worth 11.4 tokens in 49 ms against 4.9 in 24
+        const auto run = [](bool on, double extra) {
+            DraftPolicy p(12);
+            p.set_first_use(on);
+            p.set_sizes(2u | 4u | 8u | 16u | 32u | (1u << 12));
+            const auto ms = [](int t) { return 5.8 + 3.62 * t; };
+            for (int i = 0; i < 60; ++i) p.observe(false, 2 + (i & 1), 1 + (i & 1), 0, ms(2 + (i & 1)));
+            for (int i = 0; i < 6; ++i) p.observe(true, 5, 4, 30, ms(5));
+            int wide = 0;
+            bool first = true;
+            for (int i = 0; i < 200; ++i) {
+                const DraftPolicy::Pick k = p.choose(3, 11, 30);
+                wide += k.t == 12;
+                p.observe(k.lookup, k.t, k.t - 1, k.lookup ? 30 : 0, ms(k.t) + (k.t == 12 && first ? extra : 0.0));
+                if (k.t == 12) first = false;
+            }
+            return wide;
+        };
+        check(run(false, 0.0) == 200 && run(true, 0.0) == 200, "first use: without a slow first round both take the wide window");
+        check(run(false, 150.0) < 10, "first use, off: one slow first round prices the wide window out (what the switch is for)");
+        check(run(true, 150.0) == 200, "first use, on: the wide window stays in use");
+        // a price that is really high is still learned: a 12-row window that always costs 200 ms is left after its tries
+        DraftPolicy p(12);
+        p.set_first_use(true);
+        p.set_sizes(2u | 4u | 8u | 16u | 32u | (1u << 12));
+        int wide = 0;
+        for (int i = 0; i < 20; ++i) p.observe(true, 5, 4, 30, 24.0);
+        for (int i = 0; i < 200; ++i) {
+            const DraftPolicy::Pick k = p.choose(3, 11, 30);
+            wide += k.t == 12;
+            p.observe(k.lookup, k.t, k.t - 1, k.lookup ? 30 : 0, k.t == 12 ? 200.0 : 24.0);
+        }
+        check(wide <= 6, "first use, on: a window that is slow every time is still left");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
